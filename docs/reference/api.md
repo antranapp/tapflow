@@ -11,7 +11,7 @@ Most endpoints take and return JSON. An endpoint that takes `multipart/form-data
 
 ## Authentication {#authentication}
 
-Under each endpoint, an **Auth** line says what the request needs. It takes one of these forms:
+The **Auth** line lists the endpoint’s credentials. Runner tokens also work on the endpoints listed under **Runner tokens** below.
 
 | Auth | What the request needs |
 |---|---|
@@ -30,9 +30,9 @@ A PAT is created in **Settings → Tokens**, which the dashboard shows to Admins
 | `view` | `GET /apps`, `PUT` and `DELETE /device-favourites`, every `GET` under `/runs`, the three [session endpoints](#sessions), files under `/uploads/` (at the relay root, not under `/api/v1/`), device-session WebSockets opened from another machine |
 | `agent` | The WebSocket connection of a tapflow agent on a host other than the relay host, accepted only while the member who created the token is an Admin |
 
-Endpoints outside the table and the runner-token list below require a cookie if they need authentication. When a request carries both, which one counts depends on the scope. On a `builds:write` endpoint a valid PAT decides and the cookie is not read, so a PAT without that scope gets `403` even next to a valid cookie. On a `view` endpoint a valid cookie decides and the PAT is not read. A PAT that is unknown, revoked or expired counts as no credential, so the request gets `401` unless it also carries a valid cookie.
+Endpoints outside the table and the runner-token list below require a cookie if they need authentication. When a request carries both a cookie and a PAT, which one counts depends on the scope. On a `builds:write` endpoint a valid PAT decides and the cookie is not read, so a PAT without that scope gets `403` even next to a valid cookie. On a `view` endpoint a valid cookie decides and the PAT is not read. A PAT that is unknown, revoked or expired counts as no credential, so the request gets `401` unless it also carries a valid cookie.
 
-**Runner tokens.** A runner token (`Authorization: Bearer tflw_run_<token>`) belongs to a [runner](#runners), not to a person, and is not a PAT. It is accepted only by `POST /builds`, `POST /builds/import`, `GET /builds`, `GET /builds/:id`, writing run records (`POST` under `/runs`), `GET /sessions/:sessionId/screenshot`, `GET /sessions/:sessionId/ui-tree`, `POST /sessions/:sessionId/reach` (only for a device the runner leased) and `GET /runner`. Every other endpoint that requires authentication returns `401`.
+**Runner tokens.** A runner token (`Authorization: Bearer tflw_run_<token>`) belongs to a [runner](#runners), not to a person, and is not a PAT. The REST API accepts runner tokens for `POST /builds`, `POST /builds/import`, `GET /builds`, `GET /builds/:id`, every `POST` under `/runs`, the three [session endpoints](#sessions), and `GET /runner`. All three session endpoints return `403` if the runner did not lease the device. Other authenticated REST endpoints reject runner tokens with `401`. Runner tokens also authenticate the device-session WebSocket.
 
 A request that uses the cookie, carries no `Authorization` header and changes something (any method other than `GET`, `HEAD` or `OPTIONS`) is refused with `403` when its `Origin` header names a site the relay does not allow. Scripts that send a PAT are not affected.
 
@@ -532,6 +532,8 @@ Errors:
 
 ### `POST /api/v1/builds/import`
 
+**Auth:** cookie, PAT (`builds:write`), or runner token · **Role for people:** Admin, Developer or QA
+
 Have the relay download a build from a URL and store it as `POST /api/v1/builds` would. Use it when the build is already in storage the relay can reach, such as a pre-signed S3 or GCS link, and whatever triggers the import cannot upload the file itself. The same roles and token scope as an upload apply: a Viewer gets `403`, a PAT needs `builds:write`, and a [runner token](#runners) stores a scratch build. The relay fetches from the same addresses for a runner as for a person, private LAN included, so treat a runner token as you would a `builds:write` PAT.
 
 ```
@@ -561,7 +563,8 @@ The request stays open until the download ends. The relay stops the download if 
 
 | Status | When |
 |--------|------|
-| `400` | `url` is missing or not an `http`/`https` URL, the address is one the relay does not reach, there were more than 5 redirects or one from `https` to `http`, or the file is refused as an upload would be. |
+| `400` | `url` is missing or not an `http`/`https` URL, the address is one the relay does not reach, there were more than 5 redirects or one from `https` to `http`, or the file fails upload validation, for example because its archive format is unsupported. |
+| `404` | The requested app does not exist and the bundle ID cannot be read, or a runner imports a build whose bundle ID is unreadable or belongs to no app. |
 | `413` | The file is over the size limit. |
 | `502` | The source answered with an error status, could not be reached, stalled or took too long. The message names the host and the status, never the URL's query or the `authorization` value. |
 | `507` | The relay is out of disk space. |
@@ -992,7 +995,7 @@ Connections opened with the token are closed. Another member's token, or an unkn
 
 ## Runners {#runners}
 
-A runner is an account for an AI agent or a CI job. It can lease a device an Admin put in the runner pool, install and launch its app, drive and reset that device, upload scratch builds and record its own runs, and nothing else. Every endpoint below except `GET /runner` is Admin-only. Disabling a runner, rotating its token or deleting it disconnects its open connections at once.
+A runner is an account for an AI agent or a CI job. It can lease a device an Admin put in the runner pool, install and launch its app, drive and reset that device, upload scratch builds and record its own runs, and nothing else. The endpoints below use an Admin’s session cookie. `GET /runner` uses a runner token. Disabling a runner, rotating its token or deleting it disconnects its open connections at once.
 
 ### `GET /api/v1/runners`
 
@@ -1225,9 +1228,9 @@ Errors are plain text. `400` for an invalid file name. `404` when the recording 
 
 <Badge type="warning" text="Experimental" />
 
-When `tapflow flow run` has an API-type token whose owner is not a Viewer, it writes a record of each run ([Recording runs](/automation/runs#recording)). The dashboard's [Flow Runs](/automation/runs) page reads these records, and the read endpoints below let you build your own CI dashboard on them.
+With a runner token or an API-type token owned by an Admin, Developer or QA, `tapflow flow run` writes a record of each run ([Recording runs](/automation/runs#recording)). The dashboard's [Flow Runs](/automation/runs) page reads these records, and the read endpoints below let you build your own CI dashboard on them.
 
-Only the user who created a run can write to it. A run created with a PAT takes writes from that PAT only. A run created with the cookie takes writes from that user's cookie or any of that user's PATs with `builds:write`. The write endpoints return these errors:
+A run created by a runner accepts writes from the same runner. A run created with a PAT takes writes from that PAT only. A run created with the cookie takes writes from that user's cookie or any of that user's PATs with `builds:write`. The write endpoints return these errors:
 
 - `404` `Run not found` for an unknown run, and `404` `No such flow in this run` for an `idx` outside the run's flows (flow report, start, and the video writes).
 - `403` `Only the run that created this record may write to it` for a credential the rule above does not allow.
@@ -1235,7 +1238,7 @@ Only the user who created a run can write to it. A run created with a PAT takes 
 
 JSON bodies are capped at 1 MiB, and a body that is not a JSON object gets `400`. The video `open` and `end` bodies are capped at 16 KiB instead.
 
-A run with a build is deleted with that build. A run created without one is deleted by the relay's daily cleanup once 7 days have passed since it was created.
+Deleting a regular build deletes its runs. Deleting a scratch build detaches its runs and keeps them for 7 days from the deletion. The relay's daily cleanup deletes runs created without a build after 7 days.
 
 ### `POST /api/v1/runs`
 

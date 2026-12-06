@@ -52,7 +52,7 @@ jobs:
           # `actions/checkout` gives `refs/pull/N/merge` for a `pull_request` event, whose first
           # parent is the base branch as it stands now and whose second is the PR's head. Diffing
           # against the first parent is exactly this PR's changes. `base.sha` from the payload is a
-          # snapshot from when the event fired, so anything main gained since would be counted as
+          # snapshot from when the event fired, so anything the base branch gained since would be counted as
           # part of the PR — safe, but it inflates how often the Swift job runs, which is the whole
           # point of this gate.
           # **A `git` that errors is another way of not knowing, and `set -e` made it the one way that
@@ -61,7 +61,7 @@ jobs:
           # would fail, and a required check would go red over a transient error instead of just
           # running the job. Every one of them falls through to the default.
           base=""
-          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet HEAD^2 >/dev/null; then
             base=$(git rev-parse HEAD^1) || base=""
           elif [ -n "${BASE:-}" ] && git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
             base=$(git merge-base "$BASE" HEAD) || base=""
@@ -168,6 +168,8 @@ jobs:
           node-version: ${{ matrix.node }}
 
       - if: matrix.suite == 'scripts'
+        env:
+          NETFILTER_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: pnpm test:scripts
 
       - if: matrix.suite == 'dashboard'
