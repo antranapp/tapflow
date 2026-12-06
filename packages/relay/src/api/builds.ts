@@ -729,7 +729,8 @@ export async function ingestBuildFile(
       // A runner's build goes to the app that already owns its bundle ID, and changes nothing about that app: the
       // build is gone in a day, and an ID, a platform or a whole app it added would not be. `app_id` is not read, so
       // a runner cannot add an ID to a person's app; an ID no app owns, or one that could not be read, is refused.
-      const owner = bundleId === null ? null : ownerOf(db, bundleId)
+      // The reserved ID is an unreadable one too: a plist can name it, and the app that collects those is not a runner's.
+      const owner = bundleId === null || bundleId === UNKNOWN_BUNDLE_ID ? null : ownerOf(db, bundleId)
       const route = runnerId !== null
         ? (owner === null ? { kind: 'unknown-bundle' as const } : { kind: 'ok' as const, appId: owner })
         : routeUploadToApp(db, {
@@ -755,7 +756,7 @@ export async function ingestBuildFile(
     if (outcome.kind === 'unknown-bundle') {
       unlinkSafe(savedPath, 'rejected runner upload')
       return reply(404, {
-        error: bundleId === null
+        error: bundleId === null || bundleId === UNKNOWN_BUNDLE_ID
           ? 'The bundle ID could not be read from this build, so it belongs to no app. A runner can upload builds only of an app the team already has.'
           : `No app has the bundle ID ${bundleId}. A runner can upload builds only of an app the team already has: add the app in App Center, or upload a build of it with a person's credential, first.`,
       })

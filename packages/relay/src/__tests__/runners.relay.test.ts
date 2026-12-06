@@ -251,6 +251,23 @@ describe('runner accounts', () => {
     expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([])
   })
 
+  it('a runner\'s build with no readable bundle ID is refused, even when the app collecting those exists', async () => {
+    const r = await createRunner('a')
+    const unknown = anApp()
+    getDb().prepare("INSERT INTO app_bundle_ids (app_id, platform, bundle_id) VALUES (?, 'ios', '__unknown__')").run(unknown)
+    for (const [name, plist] of [
+      ['NoId', PLIST.replace(/<key>CFBundleIdentifier<\/key><string>[^<]*<\/string>/, '')],
+      ['Reserved', PLIST.replace('com.example.scratch', '__unknown__')],
+    ] as const) {
+      const up = await call(port, 'POST', '/api/v1/builds', { bearer: r.token }, multipart(fs.readFileSync(makeAppTarGz(tmpDir, name, plist))))
+      expect(up.status, name).toBe(404)
+      expect(String(up.body.error), name).toContain('could not be read')
+    }
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM builds').get()).toEqual({ n: 0 })
+    const dir = path.join(uploadsDir, 'builds')
+    expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([])
+  })
+
   it('purging a scratch build keeps its runs, detached, for the buildless week (review P1-F3)', async () => {
     const r = await createRunner('a')
     const buildId = Number(getDb().prepare(`INSERT INTO builds (app_id, file_path, platform, scratch, runner_id) VALUES (?, '/nope', 'ios', 1, ?)`).run(anApp(), r.id).lastInsertRowid)
