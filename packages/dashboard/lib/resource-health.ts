@@ -18,3 +18,14 @@ export function getResourceHealth(
   if (res.cpuPercent >= RESOURCE_WARN_THRESHOLD || memPercent >= RESOURCE_WARN_THRESHOLD) return 'warning'
   return 'healthy'
 }
+
+/** The disk bar: how full the agent's home volume is, labelled by what is left, since a free amount is what says
+ *  whether another simulator fits. Shown only, never part of the health above: a full disk is not what the relay
+ *  admits on. Undefined for an agent that sends no reading. */
+export function diskReading(res: AgentResources | undefined): { usedPercent: number; freeLabel: string } | undefined {
+  if (!res || res.diskFreeMB === undefined || !res.diskTotalMB) return undefined
+  const usedPercent = ((res.diskTotalMB - res.diskFreeMB) / res.diskTotalMB) * 100
+  const freeGB = res.diskFreeMB / 1024
+  const amount = freeGB >= 1024 ? `${(freeGB / 1024).toFixed(1)} TB` : `${freeGB >= 10 ? Math.round(freeGB) : freeGB.toFixed(1)} GB`
+  return { usedPercent, freeLabel: `${amount} free` }
+}

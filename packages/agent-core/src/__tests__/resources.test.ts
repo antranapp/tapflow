@@ -182,4 +182,26 @@ describe('createResourceSampler', () => {
       expect(await createResourceSampler({ sysctl: tool('sysctl_would_answer', 'echo 1') }).getMemoryPressure()).toBeUndefined()
     })
   })
+
+  describe('getDiskUsage', () => {
+    it('reads the free and total space of the volume holding the path, in MB', async () => {
+      const st = fs.statfsSync(dir)
+      const disk = await createResourceSampler({ diskPath: dir }).getDiskUsage()
+      expect(disk?.diskTotalMB).toBe(Math.round(st.blocks * st.bsize / 1024 / 1024))
+      // Free space moves between the two reads; anything else on the machine can write meanwhile.
+      expect(Math.abs(disk!.diskFreeMB - st.bavail * st.bsize / 1024 / 1024)).toBeLessThan(512)
+      expect(disk!.diskFreeMB).toBeGreaterThan(0)
+      expect(disk!.diskFreeMB).toBeLessThanOrEqual(disk!.diskTotalMB)
+    })
+
+    it('gives no reading for a path it cannot ask about', async () => {
+      expect(await createResourceSampler({ diskPath: path.join(dir, 'no-such-dir') }).getDiskUsage()).toBeUndefined()
+    })
+
+    it('reads the home volume by default', async () => {
+      const st = fs.statfsSync(os.homedir())
+      const disk = await createResourceSampler().getDiskUsage()
+      expect(disk?.diskTotalMB).toBe(Math.round(st.blocks * st.bsize / 1024 / 1024))
+    })
+  })
 })

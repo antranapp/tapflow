@@ -255,6 +255,17 @@ describe('QASession — the Mac card follows the relay\'s admission reading', ()
     return (await screen.findByText('studio-mac')).closest('button')!
   }
 
+  it('shows the Mac\'s free disk as a third bar, and no bar from an agent that sends no reading', async () => {
+    const card = await macCard({ booting: false, overloaded: false, memoryRefuses: [] })
+    expect(card.textContent).not.toContain('Disk')
+    await act(async () => {
+      deliver!({ type: 'agents:listed', sessions: [{ ...AGENTS[0]!, resources: { ...hot, diskFreeMB: 52 * 1024, diskTotalMB: 926 * 1024 }, admission: { booting: false, overloaded: false, memoryRefuses: [] } }] })
+    })
+    const updated = screen.getByText('studio-mac').closest('button')!
+    expect(updated.textContent).toContain('Disk')
+    expect(updated.textContent).toContain('52 GB free')
+  })
+
   it('lets a person pick a Mac at 97 % CPU while a device is starting there, and says so', async () => {
     const card = await macCard({ booting: true, overloaded: false, memoryRefuses: [] })
     expect(card.disabled).toBe(false)

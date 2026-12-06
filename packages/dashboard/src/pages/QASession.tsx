@@ -35,7 +35,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { SearchInput } from '@/components/ui/search-input';
 import type { DeviceSummary, SessionInfo } from '@/lib/types';
 import { holderKindLabel } from '@/lib/aiSession';
-import { getResourceHealth, RESOURCE_STALE_MS, type ResourceHealth } from '@/lib/resource-health';
+import { diskReading, getResourceHealth, RESOURCE_STALE_MS, type ResourceHealth } from '@/lib/resource-health';
 import { announceEndedSessions, classifyResume, interruptedSessions, minutesLeft, type ResumeStep, type ResumeTarget } from '@/lib/resumeEntry';
 import {
   InterruptedSessionsBanner, ResumeWaitBanner, RestartDialog, TakeOverDialog, type InterruptedSession,
@@ -567,6 +567,7 @@ function QASessionPage() {
                     const deviceCount = s.devices.filter((d) => d.platform === os).length
                     const cpuPercent = res?.cpuPercent ?? 0
                     const memPercent = res ? (res.memUsedMB / res.memTotalMB) * 100 : 0
+                    const disk = diskReading(res)
                     // The dot and bars show the readings; whether the Mac takes a new session is the relay's call, which
                     // pauses its CPU check while a device is booting there — a threshold recomputed here would block a
                     // Mac the relay lets in.
@@ -615,6 +616,9 @@ function QASessionPage() {
                                   <div className="flex flex-col gap-1.5 w-full">
                                     <ResourceBar label="CPU" percent={cpuPercent} colorClass="bg-blue-400" />
                                     <ResourceBar label="RAM" percent={memPercent} colorClass="bg-violet-400" />
+                                    {disk && (
+                                      <ResourceBar label="Disk" percent={disk.usedPercent} value={disk.freeLabel} colorClass="bg-teal-400" />
+                                    )}
                                   </div>
                                 )}
                               </button>
@@ -671,12 +675,13 @@ function ResourceHealthDot({ health }: { health: ResourceHealth }) {
   return <span data-testid="resource-health-dot" className={cn('inline-block h-2 w-2 shrink-0 rounded-full', colorClass)} />
 }
 
-function ResourceBar({ label, percent, colorClass }: { label: string; percent: number; colorClass: string }) {
+/** `value` replaces the percentage on the right, for a reading better said as an amount. */
+function ResourceBar({ label, percent, value, colorClass }: { label: string; percent: number; value?: string; colorClass: string }) {
   return (
     <div className="flex flex-col gap-0.5">
       <div className="flex justify-between text-[10px] text-muted-foreground">
         <span>{label}</span>
-        <span>{percent.toFixed(0)}%</span>
+        <span>{value ?? `${percent.toFixed(0)}%`}</span>
       </div>
       <div className="h-1 w-full rounded-full bg-muted overflow-hidden">
         <div

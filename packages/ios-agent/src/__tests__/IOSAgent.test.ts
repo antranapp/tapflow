@@ -6953,8 +6953,31 @@ describe('IOSAgent', () => {
       internals.resources.getMemoryPressure = () => Promise.resolve(undefined)
       const sendOn = vi.spyOn(internals, 'sendOn')
       const reports = () => sendOn.mock.calls.filter(([, msg]) => msg.type === 'agent:resources').length
-      return { internals, releases, reports }
+      const sent = () => sendOn.mock.calls.filter(([, msg]) => msg.type === 'agent:resources')
+        .map(([, msg]) => (msg as unknown as { resources: Record<string, unknown> }).resources)
+      return { internals, releases, reports, sent }
     }
+
+    it('carries the disk reading, and leaves both fields out when there is none', async () => {
+      const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl())
+      const { internals, releases, sent } = holdSamples(agent)
+      const disk = internals.resources as unknown as { getDiskUsage: () => Promise<{ diskFreeMB: number; diskTotalMB: number } | undefined> }
+      disk.getDiskUsage = () => Promise.resolve({ diskFreeMB: 52_000, diskTotalMB: 926_000 })
+      await agent.connect(`ws://localhost:${port}`)
+      await vi.waitFor(() => expect(releases).toHaveLength(1))
+      releases[0]()
+      await vi.waitFor(() => expect(sent()).toHaveLength(1))
+      expect(sent()[0]).toMatchObject({ diskFreeMB: 52_000, diskTotalMB: 926_000 })
+
+      disk.getDiskUsage = () => Promise.resolve(undefined)
+      void internals.reportResources()
+      await vi.waitFor(() => expect(releases).toHaveLength(2))
+      releases[1]()
+      await vi.waitFor(() => expect(sent()).toHaveLength(2))
+      expect(sent()[1]).not.toHaveProperty('diskFreeMB')
+      expect(sent()[1]).not.toHaveProperty('diskTotalMB')
+      agent.disconnect()
+    })
 
     it('sends nothing for a sample that lands after its socket closed', async () => {
       const agent = new IOSAgent({ intervalMs: 50 }, mockSimctl())

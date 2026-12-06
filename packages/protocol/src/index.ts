@@ -22,6 +22,11 @@ export interface AgentResources {
   /** The kernel's own memory pressure on the agent's Mac. Absent where the agent cannot read it (not macOS) and
    *  from agents that predate it. */
   memoryPressure?: MemoryPressure
+  /** Free and total space, in MB, on the volume holding the agent user's home directory, where simulators and
+   *  emulator images live. "Free" is what a non-root process can still write (`statfs` `bavail`), so it leaves out
+   *  APFS purgeable space that Finder counts as available. Absent where it cannot be read and from older agents. */
+  diskFreeMB?: number
+  diskTotalMB?: number
 }
 
 /**
