@@ -8,7 +8,7 @@ import { RelayServer } from '../RelayServer'
 import { initDb, getDb, closeDb } from '../db'
 import { makePasswordHash } from '../api/auth'
 import { signJwt, hashPat } from '../middleware/auth'
-import { handleImportBuild, handleUploadBuild } from '../api/builds'
+import { handleImportBuild, handleUploadBuild, ingestBuildFile } from '../api/builds'
 import { isBlockedAddress } from '../lib/webhookUrl'
 import type { LookupFn } from '../lib/safeHttp'
 import { makeAppZip } from './helpers/zipFixture'
@@ -191,5 +191,17 @@ describe('handleImportBuild against a local source', () => {
     while (storedFiles().length > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
     expect(storedFiles()).toEqual([])
     expect(buildCount()).toBe(before)
+  })
+})
+
+describe('ingestBuildFile', () => {
+  it('removes the file when storing the build throws', async () => {
+    const dir = path.join(uploadsDir, 'builds')
+    fs.mkdirSync(dir, { recursive: true })
+    const saved = path.join(dir, 'Throws.app.zip')
+    fs.writeFileSync(saved, zipBytes)
+    // No user 9999: the uploader foreign key makes the insert throw.
+    await expect(ingestBuildFile(saved, 'Throws.app.zip', {}, 9999)).rejects.toThrow()
+    expect(fs.existsSync(saved)).toBe(false)
   })
 })

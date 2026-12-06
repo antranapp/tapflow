@@ -429,13 +429,13 @@ Authorization: Bearer tflw_pat_<token>  (or session cookie)
 
 The file goes through the upload's own checks, including its file types and size limit (`TAPFLOW_MAX_BUILD_BYTES`), and the response is the upload's `201` with the new build.
 
-The relay reaches the same addresses as a [webhook](/operate/webhooks#security): addresses on your LAN and the internet, but not loopback, link-local or a cloud metadata address. It follows up to 5 redirects and checks each one the same way.
+The relay reaches the same addresses as a [webhook](/operate/webhooks#security): addresses on your LAN and the internet, but not loopback, link-local or a cloud metadata address. It follows up to 5 redirects and checks each one the same way, and does not follow an `https` URL to an `http` one.
 
-The request stays open until the download ends. A download that sends nothing for 60 seconds, or takes longer than `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS` (600 by default), is stopped. If something between the caller and the relay closes long requests sooner, download the file and send it to `POST /api/v1/builds` instead.
+The request stays open until the download ends. A source that sends nothing for 60 seconds, before or during the file, or takes longer than `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS` (600 by default), is stopped. If something between the caller and the relay closes long requests sooner, download the file and send it to `POST /api/v1/builds` instead.
 
 | Status | When |
 |--------|------|
-| `400` | `url` is missing or not an `http`/`https` URL, the address is one the relay does not reach, there were more than 5 redirects, or the file is refused as an upload would be. |
+| `400` | `url` is missing or not an `http`/`https` URL, the address is one the relay does not reach, there were more than 5 redirects or one from `https` to `http`, or the file is refused as an upload would be. |
 | `413` | The file is over the size limit. |
 | `502` | The source answered with an error status, could not be reached, stalled or took too long. The message names the host and the status, never the URL's query or the `authorization` value. |
 | `507` | The relay is out of disk space. |

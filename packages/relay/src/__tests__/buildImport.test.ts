@@ -6,7 +6,7 @@ import os from 'os'
 import path from 'path'
 import { isBlockedAddress } from '../lib/webhookUrl'
 import type { LookupFn } from '../lib/safeHttp'
-import { downloadBuild, resolveImportFilename, ImportError, MAX_IMPORT_REDIRECTS, type DownloadOptions } from '../lib/buildImport'
+import { downloadBuild, resolveImportFilename, resolveRedirect, ImportError, MAX_IMPORT_REDIRECTS, type DownloadOptions } from '../lib/buildImport'
 
 // Sources listen on 127.0.0.1, which the real policy blocks; names are pointed there through an injected lookup and
 // the policy lets 127.0.0.1 through. Tests about blocking keep the metadata address blocked.
@@ -167,5 +167,59 @@ describe('downloadBuild', () => {
   it('an invalid URL is 400', async () => {
     expect((await rejection(downloadBuild(opts('not a url')))).status).toBe(400)
     expect((await rejection(downloadBuild(opts('ftp://ci.test/a.apk')))).status).toBe(400)
+  })
+  it('closes the socket of an error body it does not read', async () => {
+    const sockets: net.Socket[] = []
+    const { port } = await source((_q, res) => { res.writeHead(404); const t = setInterval(() => res.write('x'), 20); res.on('close', () => clearInterval(t)) })
+    servers[servers.length - 1].on('connection', (s: net.Socket) => sockets.push(s))
+    await rejection(downloadBuild(opts(`http://ci.test:${port}/a.apk`)))
+    const deadline = Date.now() + 1000
+    while (sockets.some((s) => !s.destroyed) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    expect(sockets.length).toBe(1)
+    expect(sockets.every((s) => s.destroyed)).toBe(true)
+  })
+
+  it('closes the socket of a redirect body it does not read', async () => {
+    const sockets: net.Socket[] = []
+    const { port } = await source((q, res) => {
+      if (q.url === '/r') { res.writeHead(302, { Location: '/gone' }); const t = setInterval(() => res.write('x'), 20); res.on('close', () => clearInterval(t)); return }
+      res.writeHead(404); res.end()
+    })
+    servers[servers.length - 1].on('connection', (s: net.Socket) => sockets.push(s))
+    await rejection(downloadBuild(opts(`http://ci.test:${port}/r`)))
+    const deadline = Date.now() + 1000
+    while (sockets.some((s) => !s.destroyed) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    expect(sockets.every((s) => s.destroyed)).toBe(true)
+  })
+
+  it('a source that never sends headers is stalled', async () => {
+    const { port } = await source(() => { /* never answers */ })
+    const started = Date.now()
+    const e = await rejection(downloadBuild(opts(`http://ci.test:${port}/a.apk`)))
+    expect(e.status).toBe(502)
+    expect(e.message).toMatch(/stalled/i)
+    expect(Date.now() - started).toBeLessThan(1500)
+  })
+
+  it('a filename with a control character is 400', async () => {
+    const { port } = await source((_q, res) => res.end('x'))
+    const e = await rejection(downloadBuild(opts(`http://ci.test:${port}/download`, { filename: 'a\u0000.apk' })))
+    expect(e.status).toBe(400)
+    expect(leftFiles()).toEqual([])
+  })
+})
+
+describe('resolveRedirect', () => {
+  const first = new URL('https://ci.example.com/a')
+  it('resolves a relative location against the current hop', () => {
+    expect(resolveRedirect(first, '/b.apk', first).href).toBe('https://ci.example.com/b.apk')
+  })
+  it('refuses a redirect from https to http', () => {
+    expect(() => resolveRedirect(first, 'http://ci.example.com/b.apk', first)).toThrow(ImportError)
+  })
+  it('allows http to https and http to http', () => {
+    const plain = new URL('http://ci.lan/a')
+    expect(resolveRedirect(plain, 'https://blob.example.com/b', plain).protocol).toBe('https:')
+    expect(resolveRedirect(plain, 'http://ci.lan/b', plain).protocol).toBe('http:')
   })
 })
