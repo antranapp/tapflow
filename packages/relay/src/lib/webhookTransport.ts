@@ -1,8 +1,11 @@
-import dns from 'dns'
 import http from 'http'
 import https from 'https'
 import net from 'net'
 import { isBlockedAddress } from './webhookUrl.js'
+import { gatedLookup, BlockedDestinationError, type LookupFn } from './safeHttp.js'
+
+// The destination rules moved to safeHttp.ts, shared with build import; re-exported so callers keep their imports.
+export { BlockedDestinationError, type LookupFn }
 
 // Minimal fetch shape so tests can inject a fake without pulling in DOM lib types.
 export type FetchLike = (
@@ -10,21 +13,8 @@ export type FetchLike = (
   init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }
 ) => Promise<{ ok: boolean; status: number; text: () => Promise<string> }>
 
-export type LookupFn = (hostname: string) => Promise<{ address: string; family: number }[]>
-
-const systemLookup: LookupFn = (hostname) => dns.promises.lookup(hostname, { all: true })
-
 // Only drained, never read for meaning, so a receiver can't make the relay buffer a large reply.
 const MAX_RESPONSE_BYTES = 64 * 1024
-
-export class BlockedDestinationError extends Error {
-  constructor(host: string, address: string) {
-    super(`${host} resolves to ${address}, a loopback or metadata address`)
-    this.name = 'BlockedDestinationError'
-  }
-}
-
-type LookupCallback = (err: Error | null, address: string | dns.LookupAddress[], family?: number) => void
 
 /**
  * Webhook delivery transport. Unlike global fetch it judges the addresses a hostname resolves to, and
@@ -36,26 +26,8 @@ type LookupCallback = (err: Error | null, address: string | dns.LookupAddress[],
 export function createSafeFetch(
   opts: { lookup?: LookupFn; isBlocked?: (ip: string) => boolean } = {}
 ): FetchLike {
-  const resolve = opts.lookup ?? systemLookup
   const isBlocked = opts.isBlocked ?? isBlockedAddress
-
-  const gatedLookup = (hostname: string, options: dns.LookupOptions, callback: LookupCallback): void => {
-    resolve(hostname).then(
-      (answers) => {
-        if (answers.length === 0) return callback(Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { code: 'ENOTFOUND' }), '')
-        // Blocked answers are dropped rather than failing the name: macOS answers a LAN host's `.local`
-        // name with its fe80:: address next to its 192.168.x one, and that host is a webhook receiver this
-        // feature exists for. Dropping is safe because only what survives is handed to the socket.
-        const permitted = answers.filter((a) => !isBlocked(a.address))
-        if (permitted.length === 0) return callback(new BlockedDestinationError(hostname, answers[0].address), '')
-        const wanted = options.family === 4 || options.family === 6 ? permitted.filter((a) => a.family === options.family) : permitted
-        if (wanted.length === 0) return callback(Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { code: 'ENOTFOUND' }), '')
-        if (options.all) return callback(null, wanted)
-        callback(null, wanted[0].address, wanted[0].family)
-      },
-      (err: Error) => callback(err, '')
-    )
-  }
+  const lookup = gatedLookup(opts)
 
   return (url, init) =>
     new Promise((resolvePromise, reject) => {
@@ -79,7 +51,7 @@ export function createSafeFetch(
             ...init.headers,
             'Content-Length': String(Buffer.byteLength(init.body)),
           },
-          lookup: gatedLookup as unknown as net.LookupFunction,
+          lookup,
           signal: init.signal,
           // A pooled socket would skip the lookup; every delivery resolves and is judged afresh.
           agent: false,

@@ -10,8 +10,10 @@ import { androidSdkCandidates, findOnPath, hostExecutableName } from '@tapflowio
 import { getDb } from '../db.js'
 import { parseBinaryPlist } from '../lib/binaryPlist.js'
 import { assertCanWrite, requireAuth, requireBuildAuth } from '../middleware/auth.js'
-import { json, readJson } from '../router.js'
+import { json, readJson, BodyTooLargeError } from '../router.js'
 import { pipeUpload, unlinkSafe, StorageFullError, assertDiskRoom } from '../lib/uploads.js'
+import { downloadBuild, ImportError } from '../lib/buildImport.js'
+import type { SafeDeps } from '../lib/safeHttp.js'
 import { deliverWebhooks } from '../lib/webhooks.js'
 import { deleteBuildsWithDependents, type BuildFileDirs } from '../lib/buildDeletion.js'
 import { clampLabel, cleanBuildText, overrideOf, withBinary, MAX_BUILD_TEXT } from '../lib/buildVersion.js'
@@ -31,6 +33,16 @@ export function buildFileKind(filename: string): BuildFileKind {
   if (lower.endsWith('.ipa')) return 'ipa'
   if (lower.endsWith('.aab')) return 'aab'
   return 'unknown'
+}
+
+/** Why a build file of this kind is refused, or null when it is accepted. Shared by upload and URL import. */
+export function fileKindError(kind: BuildFileKind): string | null {
+  switch (kind) {
+    case 'ipa': return 'iOS simulator builds must be in .app.zip or .tar.gz format. Zip (or tar.gz, e.g. an EAS simulator build) the .app directory built for iphonesimulator and upload it.'
+    case 'aab': return 'Android emulator installs require an .apk. Build an .apk (not .aab) and upload it.'
+    case 'unknown': return 'Only .app.zip / .tar.gz (iOS) or .apk (Android) files allowed'
+    default: return null
+  }
 }
 
 /** 알려진 아카이브 확장자를 벗긴 베이스 이름(메타 부재 시 앱 이름 폴백용). */
@@ -619,85 +631,36 @@ export async function validateTarGz(tarPath: string): Promise<string | null> {
   })
 }
 
-export function handleUploadBuild(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-  uploadsDir: string
-): void {
-  const auth = requireBuildAuth(req, res)
-  if (!auth || !assertCanWrite(res, auth.userId)) return
+/** What `ingestBuildFile` reads from the caller's fields; the upload's form fields and the import's JSON alike. */
+export interface IngestFields { label?: string; status?: string; version_name?: string; build_number?: string; app_id?: string }
 
-  const bb = busboy({ headers: req.headers, limits: { fileSize: maxBuildUploadBytes() } })
-  const fields: Record<string, string> = {}
-  let savedPath = ''
-  let originalName = ''
-  let fileError = ''
-  let writePromise: Promise<void> = Promise.resolve()
-
-  bb.on('field', (name, val) => { fields[name] = val })
-
-  bb.on('file', (_field, stream, info) => {
-    // busboy destroys a file's stream with an error when the body ends inside it, and a stream with no
-    // `'error'` listener throws. The response is `bb`'s own `'error'` handler's job.
-    stream.on('error', () => {})
-    // No filename when busboy took the part for a file only by its `application/octet-stream` type. An empty
-    // name is an unknown kind, so it is refused below like any other unsupported file.
-    originalName = info.filename ?? ''
-    const kind = buildFileKind(originalName)
-
-    if (kind === 'ipa') {
-      fileError = 'iOS simulator builds must be in .app.zip or .tar.gz format. Zip (or tar.gz, e.g. an EAS simulator build) the .app directory built for iphonesimulator and upload it.'
-      stream.resume()
-      return
-    }
-    if (kind === 'aab') {
-      fileError = 'Android emulator installs require an .apk. Build an .apk (not .aab) and upload it.'
-      stream.resume()
-      return
-    }
-    if (kind === 'unknown') {
-      fileError = 'Only .app.zip / .tar.gz (iOS) or .apk (Android) files allowed'
-      stream.resume()
-      return
-    }
-
-    // 충돌 방지: 같은 ms + 같은 파일명 동시 업로드(특히 CI 자동화) 시 file_path 공유를 막는다.
-    const fileName = `${Date.now()}-${randomUUID().slice(0, 8)}_${path.basename(originalName)}`
-    savedPath = path.join(uploadsDir, 'builds', fileName)
-    fs.mkdirSync(path.dirname(savedPath), { recursive: true })
-    // 크기 상한 초과 시 busboy가 스트림을 잘라('limit') 보내므로, 잘린 파일을 유효 빌드로 저장하면 안 된다.
-    stream.on('limit', () => { fileError = 'File exceeds the upload size limit' })
-    writePromise = pipeUpload(stream, savedPath, 'failed build upload')
-  })
-
-  bb.on('finish', async () => {
-    // A failed write rejects this, and an uncaught rejection in this async listener would end the relay.
-    // `pipeUpload` has already removed the file.
-    try {
-      await writePromise
-    } catch (err) {
-      if (err instanceof StorageFullError) return json(res, 507, { error: err.message })
-      return json(res, 500, { error: 'Upload failed' })
-    }
-    if (fileError) {
-      if (savedPath) unlinkSafe(savedPath, 'rejected upload')
-      return json(res, 400, { error: fileError })
-    }
-    if (!savedPath) return json(res, 400, { error: 'File required' })
+/**
+ * Everything a build file goes through once it is on disk: the upload and the URL import both end here, so they
+ * cannot accept different files or store them differently. Owns `savedPath`: removed on every outcome but 201.
+ */
+export async function ingestBuildFile(
+  savedPath: string,
+  originalName: string,
+  fields: IngestFields,
+  userId: number,
+): Promise<{ status: number; body: unknown }> {
+  const reply = (status: number, body: unknown) => ({ status, body })
+  // A throw (a database error, a full disk) would otherwise leave a file no row names, which the purge never finds.
+  try {
     // Before any archive work, so a refused request does not pay for validating it.
     const label = clampLabel(fields.label)
     const versionInput = cleanBuildText(fields.version_name)
     const buildInput = cleanBuildText(fields.build_number)
     if (versionInput === false || buildInput === false) {
       unlinkSafe(savedPath, 'rejected upload')
-      return json(res, 400, { error: `version_name and build_number are at most ${MAX_BUILD_TEXT} characters` })
+      return reply(400, { error: `version_name and build_number are at most ${MAX_BUILD_TEXT} characters` })
     }
 
     const kind = buildFileKind(originalName)
     const isIos = kind === 'ios-zip' || kind === 'ios-tar'
     // What the file is, not the caller's `platform` field: it decides which of the app's IDs the build's becomes.
     const platform: Platform = isIos ? 'ios' : 'android'
-    const status = ['Backlog', 'In Progress', 'Done', 'Rejected'].includes(fields.status)
+    const status = fields.status !== undefined && ['Backlog', 'In Progress', 'Done', 'Rejected'].includes(fields.status)
       ? fields.status : null
 
     let bundleId: string | null = null
@@ -712,14 +675,14 @@ export function handleUploadBuild(
         const tarError = await validateTarGz(savedPath)
         if (tarError) {
           unlinkSafe(savedPath, 'rejected upload')
-          return json(res, 400, { error: tarError })
+          return reply(400, { error: tarError })
         }
       }
 
       const info = extractAppInfo(savedPath)
       if (info === null) {
         fs.unlinkSync(savedPath)
-        return json(res, 400, { error: 'No .app directory found in the archive. Upload a .app.zip or .tar.gz that contains a .app directory.' })
+        return reply(400, { error: 'No .app directory found in the archive. Upload a .app.zip or .tar.gz that contains a .app directory.' })
       }
 
       // lipo 슬라이스 검증 (macOS only; Linux에서는 null → skip)
@@ -728,7 +691,7 @@ export function handleUploadBuild(
         const sliceOk = hasSimulatorSlice(savedPath, appDir)
         if (sliceOk === false) {
           fs.unlinkSync(savedPath)
-          return json(res, 400, { error: 'This build contains device-only slices. Build for iphonesimulator to include a simulator slice.' })
+          return reply(400, { error: 'This build contains device-only slices. Build for iphonesimulator to include a simulator slice.' })
         }
       }
 
@@ -764,16 +727,16 @@ export function handleUploadBuild(
                             bundle_id, status_label, file_path, label, version_label, uploader_id, platform)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(route.appId, versionName, buildNumber, overrideOf(versionInput, versionName), overrideOf(buildInput, buildNumber),
-        bundleId, status, filePath, label, label, auth.userId, platform)
+        bundleId, status, filePath, label, label, userId, platform)
       return { kind: 'inserted' as const, buildId: result.lastInsertRowid }
     })()
     if (outcome.kind === 'app-not-found') {
       unlinkSafe(savedPath, 'app not found')
-      return json(res, 404, { error: 'App not found' })
+      return reply(404, { error: 'App not found' })
     }
     if (outcome.kind === 'reject-null-bundle') {
       unlinkSafe(savedPath, 'rejected upload')
-      return json(res, 400, { error: nullBundleMessage(aaptFound) })
+      return reply(400, { error: nullBundleMessage(aaptFound) })
     }
     const result = { lastInsertRowid: outcome.buildId }
 
@@ -784,11 +747,153 @@ export function handleUploadBuild(
       WHERE b.id = ?
     `).get(result.lastInsertRowid) as BuildRowWithBinary
 
-    json(res, 201, withBinary(build))
+    return reply(201, withBinary(build))
+  } catch (err) {
+    unlinkSafe(savedPath, 'failed build ingest')
+    throw err
+  }
+}
+
+export function handleUploadBuild(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  uploadsDir: string
+): void {
+  const auth = requireBuildAuth(req, res)
+  if (!auth || !assertCanWrite(res, auth.userId)) return
+
+  const bb = busboy({ headers: req.headers, limits: { fileSize: maxBuildUploadBytes() } })
+  const fields: Record<string, string> = {}
+  let savedPath = ''
+  let originalName = ''
+  let fileError = ''
+  let writePromise: Promise<void> = Promise.resolve()
+
+  bb.on('field', (name, val) => { fields[name] = val })
+
+  bb.on('file', (_field, stream, info) => {
+    // busboy destroys a file's stream with an error when the body ends inside it, and a stream with no
+    // `'error'` listener throws. The response is `bb`'s own `'error'` handler's job.
+    stream.on('error', () => {})
+    // No filename when busboy took the part for a file only by its `application/octet-stream` type. An empty
+    // name is an unknown kind, so it is refused below like any other unsupported file.
+    originalName = info.filename ?? ''
+    const kind = buildFileKind(originalName)
+
+    const refusal = fileKindError(kind)
+    if (refusal) {
+      fileError = refusal
+      stream.resume()
+      return
+    }
+
+    // 충돌 방지: 같은 ms + 같은 파일명 동시 업로드(특히 CI 자동화) 시 file_path 공유를 막는다.
+    const fileName = `${Date.now()}-${randomUUID().slice(0, 8)}_${path.basename(originalName)}`
+    savedPath = path.join(uploadsDir, 'builds', fileName)
+    fs.mkdirSync(path.dirname(savedPath), { recursive: true })
+    // 크기 상한 초과 시 busboy가 스트림을 잘라('limit') 보내므로, 잘린 파일을 유효 빌드로 저장하면 안 된다.
+    stream.on('limit', () => { fileError = 'File exceeds the upload size limit' })
+    writePromise = pipeUpload(stream, savedPath, 'failed build upload')
+  })
+
+  bb.on('finish', async () => {
+    // A failed write rejects this, and an uncaught rejection in this async listener would end the relay.
+    // `pipeUpload` has already removed the file.
+    try {
+      await writePromise
+    } catch (err) {
+      if (err instanceof StorageFullError) return json(res, 507, { error: err.message })
+      return json(res, 500, { error: 'Upload failed' })
+    }
+    if (fileError) {
+      if (savedPath) unlinkSafe(savedPath, 'rejected upload')
+      return json(res, 400, { error: fileError })
+    }
+    if (!savedPath) return json(res, 400, { error: 'File required' })
+    const r = await ingestBuildFile(savedPath, originalName, fields, auth.userId)
+    json(res, r.status, r.body)
   })
 
   bb.on('error', () => json(res, 500, { error: 'Upload failed' }))
   req.pipe(bb)
+}
+
+const IMPORT_STALL_MS = 60_000
+
+/** `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS`, 600 when unset or not a positive number. Read per call, like the size cap. */
+function importTimeoutMs(): number {
+  const v = Number(process.env.TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS)
+  return Number.isFinite(v) && v > 0 ? v * 1000 : 600_000
+}
+
+interface ImportBody {
+  url?: unknown; filename?: unknown; authorization?: unknown
+  label?: unknown; status?: unknown; version_name?: unknown; build_number?: unknown; app_id?: unknown
+}
+
+const optionalText = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
+
+/**
+ * `POST /api/v1/builds/import`: the relay downloads the build from `url` and stores it as an upload would. The
+ * request stays open for the download; a caller behind a proxy with a short request timeout downloads the file
+ * itself and uploads it instead.
+ */
+export async function handleImportBuild(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  uploadsDir: string,
+  deps: SafeDeps & { stallMs?: number; totalMs?: number } = {},
+): Promise<void> {
+  const auth = requireBuildAuth(req, res)
+  if (!auth || !assertCanWrite(res, auth.userId)) return
+  let body: ImportBody
+  try {
+    body = await readJson<ImportBody>(req)
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) throw err
+    return json(res, 400, { error: 'Body must be JSON' })
+  }
+  if (body === null || typeof body !== 'object' || typeof body.url !== 'string' || body.url.trim() === '') {
+    return json(res, 400, { error: 'url is required' })
+  }
+  const appId = typeof body.app_id === 'number' ? String(body.app_id) : optionalText(body.app_id)
+
+  // The caller going away ends the download: the body is read by now, so 'close' on the response is the signal.
+  const caller = new AbortController()
+  const onClose = () => { if (!res.writableEnded) caller.abort() }
+  res.on('close', onClose)
+  try {
+    const { savedPath, originalName } = await downloadBuild({
+      url: body.url.trim(),
+      authorization: optionalText(body.authorization),
+      filename: optionalText(body.filename),
+      destDir: path.join(uploadsDir, 'builds'),
+      maxBytes: maxBuildUploadBytes(),
+      stallMs: deps.stallMs ?? IMPORT_STALL_MS,
+      totalMs: deps.totalMs ?? importTimeoutMs(),
+      refuseName: (name) => fileKindError(buildFileKind(name)),
+      signal: caller.signal,
+      lookup: deps.lookup,
+      isBlocked: deps.isBlocked,
+    })
+    if (caller.signal.aborted) {
+      unlinkSafe(savedPath, 'cancelled build import')
+      return
+    }
+    const r = await ingestBuildFile(savedPath, originalName, {
+      label: optionalText(body.label),
+      status: optionalText(body.status),
+      version_name: optionalText(body.version_name),
+      build_number: optionalText(body.build_number),
+      app_id: appId,
+    }, auth.userId)
+    json(res, r.status, r.body)
+  } catch (err) {
+    if (!(err instanceof ImportError)) throw err
+    if (!res.writableEnded && !caller.signal.aborted) json(res, err.status, { error: err.message })
+  } finally {
+    res.off('close', onClose)
+  }
 }
 
 // Fall back to 7 when the env var is missing or malformed; a NaN here would make

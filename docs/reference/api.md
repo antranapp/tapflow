@@ -404,6 +404,42 @@ Only `file` is required; every other field is optional.
 `version_name` and `build_number` are the values in use, which are the overrides when there are any. `binary` holds what was read from the build file; where the two differ, the build was overridden. The list and single-build responses are the same.
 
 
+### `POST /api/v1/builds/import`
+
+Have the relay download a build from a URL and store it as `POST /api/v1/builds` would. Use it when the build is already in storage the relay can reach, such as a pre-signed S3 or GCS link, and whatever triggers the import cannot upload the file itself. The same roles and token scope as an upload apply: a Viewer gets `403`, and a PAT needs `builds:write`.
+
+```
+Content-Type: application/json
+Authorization: Bearer tflw_pat_<token>  (or session cookie)
+```
+
+```json
+{
+  "url": "https://bucket.s3.amazonaws.com/builds/MyApp.app.zip?X-Amz-Signature=...",
+  "label": "task-123"
+}
+```
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `url` | Yes | Where the relay downloads the build file from, over `http` or `https`. It must point at the build file itself, not at an archive that contains it, such as a GitHub Actions artifact. |
+| `filename` | No | The file name the build's type is read from, such as `MyApp.app.zip`. Without it, the relay uses the file name in the source's `Content-Disposition` header, then the last part of the URL's path. Pass it when the URL does not end in the file name. |
+| `authorization` | No | Sent as the `Authorization` header to the source, for storage that needs a token. Only requests to the URL's own origin carry it: a redirect to another host does not. The relay does not store or log it. |
+| `label`, `status`, `version_name`, `build_number`, `app_id` | No | The same as on [`POST /api/v1/builds`](#post-api-v1-builds). |
+
+The file goes through the upload's own checks, including its file types and size limit (`TAPFLOW_MAX_BUILD_BYTES`), and the response is the upload's `201` with the new build.
+
+The relay reaches the same addresses as a [webhook](/operate/webhooks#security): addresses on your LAN and the internet, but not loopback, link-local or a cloud metadata address. It follows up to 5 redirects and checks each one the same way, and does not follow an `https` URL to an `http` one.
+
+The request stays open until the download ends. The relay stops the download if the source sends nothing for 60 seconds, whether or not the file has started, or if the download takes longer than `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS` (600 by default). If something between the caller and the relay closes long requests sooner, download the file and send it to `POST /api/v1/builds` instead.
+
+| Status | When |
+|--------|------|
+| `400` | `url` is missing or not an `http`/`https` URL, the address is one the relay does not reach, there were more than 5 redirects or one from `https` to `http`, or the file is refused as an upload would be. |
+| `413` | The file is over the size limit. |
+| `502` | The source answered with an error status, could not be reached, stalled or took too long. The message names the host and the status, never the URL's query or the `authorization` value. |
+| `507` | The relay is out of disk space. |
+
 ### `GET /api/v1/builds`
 
 Return a paginated list of builds.

@@ -79,6 +79,8 @@ Android는 `file`에 `MyApp.apk`를 보냅니다. 응답에는 새 빌드가 JSO
 
 텍스트 필드는 `-F` 대신 `--form-string`으로 전달합니다. `-F`는 `@`나 `<`로 시작하는 값을 파일로 읽는데 브랜치 이름이나 커밋 메시지가 이 문자로 시작할 수 있습니다. `app_id`를 포함한 전체 필드 목록은 [REST API 레퍼런스](/ko/reference/api#빌드-builds)를 참고하세요. 업로드 오류는 [빌드와 업로드](/ko/troubleshooting/builds)를 참고하세요.
 
+CI가 이미 릴레이가 닿는 저장소(미리 서명된 S3 링크 등)에 빌드를 두고 있다면, 릴레이가 직접 가져오게 할 수도 있습니다. 그 링크를 [`POST /api/v1/builds/import`](/ko/reference/api#post-api-v1-builds-import)로 보내세요. 빌드를 요청하는 쪽(다른 네트워크의 러너 등)이 릴레이에는 닿지만 파일을 올릴 수 없을 때 유용합니다.
+
 ## 3. 커밋 세부 정보를 댓글로 추가 (선택) {#_3-post-build-metadata-optional}
 
 <a id="_3-빌드-메타데이터-첨부-선택"></a>

@@ -69,6 +69,7 @@ Secrets can also live in the data directory's `.env` file. The relay loads it fi
 | `TAPFLOW_BUILD_TTL_DAYS` | — | `7` | Days a build is kept after its deletion is scheduled before the files and record are purged. Scheduling is a manual action — marking a build **Done** no longer deletes it. Set to a small value (e.g. `0.001`) to verify cleanup quickly in local testing. |
 | `TAPFLOW_MAX_BUILD_BYTES` | — | `524288000` (500 MB) | Maximum build upload size (bytes). |
 | `TAPFLOW_MAX_UNPACKED_BYTES` | — | 4× the upload limit | Maximum unpacked size of an iOS `.tar.gz` build (bytes). |
+| `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS` | — | `600` | Longest a [build import from a URL](/reference/api#post-api-v1-builds-import) may take (seconds). |
 | `TAPFLOW_MAX_COMMENT_BYTES` | — | `5242880` (5 MB) | Maximum size of a comment's image attachment (bytes). |
 | `TAPFLOW_MAX_RECORDING_BYTES` | — | `2147483648` (2 GB) | Maximum size of a session recording upload (bytes). The dashboard records a session into one file, about 1 GB an hour. A recording over this is not kept. |
 | `TAPFLOW_MIN_FREE_DISK_BYTES` | — | `1073741824` (1 GB) | Minimum free space an upload must leave on the disk (bytes). A build, recording, comment attachment, profile or team image, or flow run screenshot that would take the disk below this is refused with `507`, and what was written is removed. By default the database is on the same disk, so uploads that filled it would stop sign-in and writes too. `0` turns the check off. |

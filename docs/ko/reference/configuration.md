@@ -69,6 +69,7 @@ description: "tapflow.config.json 스키마와 환경 변수 재정의: relay, a
 | `TAPFLOW_BUILD_TTL_DAYS` | — | `7` | 삭제를 예약한 빌드의 파일·레코드를 실제로 지우기까지 보관하는 기간(일). 예약은 수동 동작이라 **Done** 표시만으로는 삭제되지 않는다. 로컬 테스트 시 `0.001` 등 작은 값으로 즉시 확인 가능. |
 | `TAPFLOW_MAX_BUILD_BYTES` | — | `524288000` (500 MB) | 빌드 업로드 크기 상한(바이트). |
 | `TAPFLOW_MAX_UNPACKED_BYTES` | — | 업로드 상한의 4배 | iOS `.tar.gz` 빌드를 풀었을 때의 크기 상한(바이트). |
+| `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS` | — | `600` | [URL에서 빌드 가져오기](/ko/reference/api#post-api-v1-builds-import)에 걸릴 수 있는 최대 시간(초). |
 | `TAPFLOW_MAX_COMMENT_BYTES` | — | `5242880` (5 MB) | 댓글 첨부 이미지 크기 상한(바이트). |
 | `TAPFLOW_MAX_RECORDING_BYTES` | — | `2147483648` (2 GB) | 세션 녹화 업로드 크기 상한(바이트). 대시보드는 세션 하나를 한 파일로 녹화합니다. 1시간이면 약 1 GB입니다. 이 값을 넘는 녹화는 저장되지 않습니다. |
 | `TAPFLOW_MIN_FREE_DISK_BYTES` | — | `1073741824` (1 GB) | 업로드 뒤 디스크에 남겨 둘 최소 여유 공간(바이트). 빌드, 녹화, 댓글 첨부, 프로필·팀 이미지, flow run 스크린샷이 디스크를 이 아래로 줄이면 릴레이가 `507`로 거부하고 쓰던 파일을 지웁니다. 기본 설정에서는 데이터베이스도 같은 디스크를 쓰므로 업로드가 디스크를 다 채우면 로그인과 쓰기가 멈춥니다. 이 값이 그만큼의 여유를 남겨 둡니다. `0`이면 검사하지 않습니다. |
