@@ -408,7 +408,7 @@ Only `file` is required; every other field is optional.
 
 ### `POST /api/v1/builds/import`
 
-Have the relay download a build from a URL and store it as `POST /api/v1/builds` would. Use it when the build is already in storage the relay can reach, such as a pre-signed S3 or GCS link, and whatever triggers the import cannot upload the file itself. The same roles and token scope as an upload apply: a Viewer gets `403`, a PAT needs `builds:write`, and a [runner token](#runners) stores a scratch build.
+Have the relay download a build from a URL and store it as `POST /api/v1/builds` would. Use it when the build is already in storage the relay can reach, such as a pre-signed S3 or GCS link, and whatever triggers the import cannot upload the file itself. The same roles and token scope as an upload apply: a Viewer gets `403`, a PAT needs `builds:write`, and a [runner token](#runners) stores a scratch build. The relay fetches from the same addresses for a runner as for a person, private LAN included, so treat a runner token as you would a `builds:write` PAT.
 
 ```
 Content-Type: application/json

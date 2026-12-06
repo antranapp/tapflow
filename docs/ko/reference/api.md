@@ -408,7 +408,7 @@ Authorization: Bearer tflw_pat_<token>  (또는 세션 쿠키)
 
 ### `POST /api/v1/builds/import`
 
-릴레이가 URL에서 빌드를 내려받아 `POST /api/v1/builds`와 똑같이 저장합니다. 빌드가 이미 릴레이가 닿는 저장소(미리 서명된 S3·GCS 링크 등)에 있고, 가져오기를 요청하는 쪽이 파일을 직접 올릴 수 없을 때 씁니다. 역할과 토큰 범위는 업로드와 같습니다. Viewer는 `403`을 받고, PAT에는 `builds:write`가 필요하며, [러너 토큰](#runners)으로 부르면 스크래치 빌드로 저장합니다.
+릴레이가 URL에서 빌드를 내려받아 `POST /api/v1/builds`와 똑같이 저장합니다. 빌드가 이미 릴레이가 닿는 저장소(미리 서명된 S3·GCS 링크 등)에 있고, 가져오기를 요청하는 쪽이 파일을 직접 올릴 수 없을 때 씁니다. 역할과 토큰 범위는 업로드와 같습니다. Viewer는 `403`을 받고, PAT에는 `builds:write`가 필요하며, [러너 토큰](#runners)으로 부르면 스크래치 빌드로 저장합니다. 러너가 불러도 릴레이는 사람이 부를 때와 같은 주소(사설 LAN 포함)에서 내려받으므로, 러너 토큰은 `builds:write` PAT만큼 조심해서 다룹니다.
 
 ```
 Content-Type: application/json
