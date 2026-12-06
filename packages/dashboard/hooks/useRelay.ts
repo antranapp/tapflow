@@ -4,7 +4,7 @@ import type { BrowserToRelay } from '@tapflowio/protocol'
 import { newRequestId } from '@/lib/requestId'
 
 const wsProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? `${wsProtocol}//${location.host}`
+const RELAY_URL = import.meta.env.VITE_RELAY_URL ?? `${wsProtocol}//${location.host}${import.meta.env.DEV ? '/ws' : ''}`
 const RECONNECT_DELAY = 2000
 
 /**
