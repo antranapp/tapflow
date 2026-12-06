@@ -9,7 +9,8 @@ import busboy from 'busboy'
 import { androidSdkCandidates, findOnPath, hostExecutableName } from '@tapflowio/agent-core/utils'
 import { getDb } from '../db.js'
 import { parseBinaryPlist } from '../lib/binaryPlist.js'
-import { assertCanWrite, requireAuth, requireBuildAuth } from '../middleware/auth.js'
+import { assertCanWrite, findUser, requireAuth, requireBuildOrRunnerAuth } from '../middleware/auth.js'
+import { runnerBuildFilter } from '../lib/buildVisibility.js'
 import { json, readJson, BodyTooLargeError } from '../router.js'
 import { pipeUpload, unlinkSafe, StorageFullError, assertDiskRoom } from '../lib/uploads.js'
 import { downloadBuild, ImportError } from '../lib/buildImport.js'
@@ -352,9 +353,12 @@ function hasSimulatorSlice(filePath: string, appDir: string): boolean | null {
 
 // ── app 자동 생성 / 조회 ──────────────────────────────────────────────────
 
-export function upsertApp(name: string, bundleId: string, platform: Platform): number {
+export function upsertApp(name: string, bundleId: string, platform: Platform, scratch = false): number {
   const db = getDb()
   const owner = ownerOf(db, bundleId)
+  // A runner's scratch build lands in the app that owns its ID and changes nothing about it: the build is gone in a
+  // day, and an ID or a platform it added would not be.
+  if (owner !== null && scratch) return owner
   if (owner !== null) {
     // The same ID on another platform joins the app, as it always has. An app that already has a different ID here
     // keeps it; the build still lands in the app that owns this one.
@@ -372,7 +376,7 @@ export function upsertApp(name: string, bundleId: string, platform: Platform): n
 type BuildRowWithBinary = { binary_version_name: string | null; binary_build_number: string | null } & Record<string, unknown>
 
 export function handleListBuilds(req: http.IncomingMessage, res: http.ServerResponse): void {
-  const auth = requireBuildAuth(req, res)
+  const auth = requireBuildOrRunnerAuth(req, res)
   if (!auth) return
 
   const u = new URL(req.url ?? '/', 'http://x')
@@ -400,6 +404,10 @@ export function handleListBuilds(req: http.IncomingMessage, res: http.ServerResp
   if (platform) { conds.push('b.platform = ?'); params.push(platform) }
   if (status)   { conds.push('b.status_label = ?'); params.push(status) }
   if (appId)    { conds.push('b.app_id = ?'); params.push(Number(appId)) }
+  // A runner sees release builds and its own scratch builds. People see release builds; an Admin may ask for the
+  // scratch ones with `scratch=1`, to find what a runner uploaded.
+  if (auth.runner) { conds.push(runnerBuildFilter('b')); params.push(auth.runner.runnerId) }
+  else if (u.searchParams.get('scratch') !== '1' || findUser(auth.userId)?.role !== 'Admin') conds.push('b.scratch = 0')
 
   const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
   const baseFrom = `
@@ -416,7 +424,7 @@ export function handleListBuilds(req: http.IncomingMessage, res: http.ServerResp
     SELECT b.id, b.app_id, ap.name, b.version_name, b.build_number, b.binary_version_name, b.binary_build_number,
            b.version_label, b.status_label, b.platform,
            b.bundle_id, b.uploaded_at, b.completed_at, b.delete_after,
-           COALESCE(u.display_name, substr(u.email, 1, instr(u.email, '@') - 1)) as uploader
+           ${/* a runner is not a teammate: it gets no roster through this column */ auth.runner ? 'NULL' : "COALESCE(u.display_name, substr(u.email, 1, instr(u.email, '@') - 1))"} as uploader
     ${baseFrom}
     ${where}
     ORDER BY b.${sortKey} ${sortDir}
@@ -431,15 +439,16 @@ export function handleGetBuild(
   res: http.ServerResponse,
   params: Record<string, string>
 ): void {
-  if (!requireBuildAuth(req, res)) return
+  const auth = requireBuildOrRunnerAuth(req, res)
+  if (!auth) return
 
   const build = getDb().prepare(`
     SELECT b.id, b.app_id, ap.name, b.version_name, b.build_number, b.binary_version_name, b.binary_build_number,
            b.version_label, b.status_label, b.platform, b.bundle_id, b.uploaded_at, b.completed_at, b.delete_after
     FROM builds_effective b
     LEFT JOIN apps ap ON ap.id = b.app_id
-    WHERE b.id = ?
-  `).get(params.id) as BuildRowWithBinary | undefined
+    WHERE b.id = ?${auth.runner ? ` AND ${runnerBuildFilter('b')}` : ''}
+  `).get(...(auth.runner ? [params.id, auth.runner.runnerId] : [params.id])) as BuildRowWithBinary | undefined
 
   if (!build) return json(res, 404, { error: 'Build not found' })
   json(res, 200, withBinary(build))
@@ -642,9 +651,13 @@ export async function ingestBuildFile(
   savedPath: string,
   originalName: string,
   fields: IngestFields,
-  userId: number,
+  uploader: number | { runnerId: number },
 ): Promise<{ status: number; body: unknown }> {
   const reply = (status: number, body: unknown) => ({ status, body })
+  // A runner's build is a scratch build: kept a day, out of App Center, never an app's latest build, and attributed to
+  // the runner rather than to a person.
+  const userId = typeof uploader === 'number' ? uploader : null
+  const runnerId = typeof uploader === 'number' ? null : uploader.runnerId
   // A throw (a database error, a full disk) would otherwise leave a file no row names, which the purge never finds.
   try {
     // Before any archive work, so a refused request does not pay for validating it.
@@ -716,7 +729,10 @@ export async function ingestBuildFile(
     // Routing can add an ID and widen the app's platform before the build row goes in; one transaction, so a failed
     // insert leaves no ID behind on an app that never got the build.
     const outcome = db.transaction(() => {
-      const route = routeUploadToApp(db, {
+      // A scratch build is routed by its ID alone: `app_id` would let a runner add an ID to a person's app.
+      const route = runnerId !== null
+        ? { kind: 'ok' as const, appId: upsertApp(appName, bundleId ?? UNKNOWN_BUNDLE_ID, platform, true) }
+        : routeUploadToApp(db, {
         appId: fields.app_id ? Number(fields.app_id) : null,
         bundleId, appName, platform,
         isAndroidArtifact: !isIos, // from the uploaded file kind, not the caller-supplied platform field
@@ -724,10 +740,12 @@ export async function ingestBuildFile(
       if (route.kind !== 'ok') return route
       const result = db.prepare(`
         INSERT INTO builds (app_id, version_name, build_number, version_name_override, build_number_override,
-                            bundle_id, status_label, file_path, label, version_label, uploader_id, platform)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            bundle_id, status_label, file_path, label, version_label, uploader_id, platform,
+                            scratch, runner_id, delete_after)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now', '+1 day') END)
       `).run(route.appId, versionName, buildNumber, overrideOf(versionInput, versionName), overrideOf(buildInput, buildNumber),
-        bundleId, status, filePath, label, label, userId, platform)
+        bundleId, status, filePath, label, label, userId, platform,
+        runnerId === null ? 0 : 1, runnerId, runnerId === null ? 0 : 1)
       return { kind: 'inserted' as const, buildId: result.lastInsertRowid }
     })()
     if (outcome.kind === 'app-not-found') {
@@ -759,8 +777,9 @@ export function handleUploadBuild(
   res: http.ServerResponse,
   uploadsDir: string
 ): void {
-  const auth = requireBuildAuth(req, res)
-  if (!auth || !assertCanWrite(res, auth.userId)) return
+  const auth = requireBuildOrRunnerAuth(req, res)
+  if (!auth || (auth.runner === undefined && !assertCanWrite(res, auth.userId))) return
+  const uploader = auth.runner ? { runnerId: auth.runner.runnerId } : auth.userId
 
   const bb = busboy({ headers: req.headers, limits: { fileSize: maxBuildUploadBytes() } })
   const fields: Record<string, string> = {}
@@ -810,7 +829,7 @@ export function handleUploadBuild(
       return json(res, 400, { error: fileError })
     }
     if (!savedPath) return json(res, 400, { error: 'File required' })
-    const r = await ingestBuildFile(savedPath, originalName, fields, auth.userId)
+    const r = await ingestBuildFile(savedPath, originalName, fields, uploader)
     json(res, r.status, r.body)
   })
 
@@ -844,8 +863,9 @@ export async function handleImportBuild(
   uploadsDir: string,
   deps: SafeDeps & { stallMs?: number; totalMs?: number } = {},
 ): Promise<void> {
-  const auth = requireBuildAuth(req, res)
-  if (!auth || !assertCanWrite(res, auth.userId)) return
+  const auth = requireBuildOrRunnerAuth(req, res)
+  if (!auth || (auth.runner === undefined && !assertCanWrite(res, auth.userId))) return
+  const uploader = auth.runner ? { runnerId: auth.runner.runnerId } : auth.userId
   let body: ImportBody
   try {
     body = await readJson<ImportBody>(req)
@@ -886,7 +906,7 @@ export async function handleImportBuild(
       version_name: optionalText(body.version_name),
       build_number: optionalText(body.build_number),
       app_id: appId,
-    }, auth.userId)
+    }, uploader)
     json(res, r.status, r.body)
   } catch (err) {
     if (!(err instanceof ImportError)) throw err

@@ -23,10 +23,13 @@ export type AuthChange =
   | { userId: number; scope: 'token'; patId: number }
   /** The member's signed-in sessions, not their tokens: a self-service password change. */
   | { userId: number; scope: 'sessions' }
+  /** A runner: disabled, deleted, or its tokens rotated. Runners are not users, so they have a change of their own. */
+  | { runnerId: number; scope: 'runner'; userId?: undefined }
 
 /** Whether a socket rests on the credential `change` reduced. */
 export function isAffectedBy(principal: SocketPrincipal, change: AuthChange): boolean {
-  if (principal.userId !== change.userId) return false
+  if (change.scope === 'runner') return principal.via === 'runner' && principal.runnerId === change.runnerId
+  if (principal.via === 'runner' || principal.userId !== change.userId) return false
   if (change.scope === 'token') return principal.via === 'pat' && principal.patId === change.patId
   if (change.scope === 'sessions') return principal.via === 'cookie'
   return true
@@ -38,6 +41,9 @@ export function isAffectedBy(principal: SocketPrincipal, change: AuthChange): bo
  */
 export const WS_ACCESS_CHANGED_REASON =
   "Unauthorized: this account's access just changed; sign in or connect again"
+/** A runner token that is unknown, expired, or whose runner is disabled — refused even on loopback, because a
+ *  client presenting one asked to be judged as that runner. */
+export const WS_RUNNER_REJECT_REASON = 'Unauthorized: this runner token was revoked or has expired, or its runner is disabled'
 /** An open socket whose token was revoked, expired, or went with its owner. */
 export const WS_TOKEN_GONE_REASON =
   'Unauthorized: this token was revoked or has expired, or its owner was removed'
@@ -102,6 +108,11 @@ export type SocketPrincipal =
   | { via: 'cookie'; userId: number; /** JWT `exp`, seconds */ jwtExp?: number; /** JWT `pwv` */ pwv: string }
   /** The PAT's id, never its hash: the hash is a bearer secret, the id is only a row. */
   | { via: 'pat'; userId: number; patId: number }
+  /**
+   * A runner token's id. Recorded on loopback too, unlike the other two: a runner is judged as a runner wherever
+   * it connects from, so disabling it must reach a socket on the relay's own Mac as well.
+   */
+  | { via: 'runner'; runnerId: number; tokenId: number }
 
 /** What the database says now about a principal's credential. */
 export interface CurrentCredential {
@@ -109,6 +120,8 @@ export interface CurrentCredential {
   userPasswordVersion: string | null
   /** PAT principals: the token row, unexpired, with its owner — or null when revoked, expired or cascaded. */
   pat: { scopes: string[]; ownerRole: string } | null
+  /** Runner principals: whether the token is still live and its runner enabled. Absent for other principals. */
+  runnerTokenLive?: boolean
 }
 
 /**
@@ -126,10 +139,11 @@ export interface CurrentCredential {
  */
 export function revalidatePrincipal(
   principal: SocketPrincipal,
-  role: 'agent' | 'browser' | 'stream' | undefined,
+  role: 'agent' | 'browser' | 'stream' | 'runner' | undefined,
   current: CurrentCredential,
   nowSeconds: number,
 ): string | null {
+  if (principal.via === 'runner') return current.runnerTokenLive === true ? null : WS_RUNNER_REJECT_REASON
   if (principal.via === 'cookie') {
     // A changed password ends the session the same way a removed member does (`passwordVersion`).
     if (current.userPasswordVersion !== principal.pwv) return WS_REJECT_REASON

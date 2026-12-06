@@ -17,7 +17,7 @@ export function handleListApps(req: http.IncomingMessage, res: http.ServerRespon
       a.id, a.name, a.platform, a.created_at,
       (SELECT bundle_id FROM app_bundle_ids WHERE app_id = a.id AND platform = 'ios')     AS ios_bundle_id,
       (SELECT bundle_id FROM app_bundle_ids WHERE app_id = a.id AND platform = 'android') AS android_bundle_id,
-      (SELECT group_concat(DISTINCT platform) FROM builds WHERE app_id = a.id)            AS build_platforms,
+      (SELECT group_concat(DISTINCT platform) FROM builds WHERE app_id = a.id AND scratch = 0) AS build_platforms,
       b.id         AS latest_build_id,
       b.version_name,
       b.build_number,
@@ -25,7 +25,7 @@ export function handleListApps(req: http.IncomingMessage, res: http.ServerRespon
       b.uploaded_at AS latest_uploaded_at
     FROM apps a
     LEFT JOIN builds_effective b ON b.id = (
-      SELECT id FROM builds WHERE app_id = a.id ORDER BY uploaded_at DESC LIMIT 1
+      SELECT id FROM builds WHERE app_id = a.id AND scratch = 0 ORDER BY uploaded_at DESC LIMIT 1
     )
     ORDER BY a.created_at DESC, a.id DESC
   `).all() as Array<Record<string, unknown> & { ios_bundle_id: string | null; android_bundle_id: string | null; build_platforms: string | null }>

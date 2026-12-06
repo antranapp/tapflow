@@ -179,6 +179,10 @@ function setIt(origin: string): string {
 /** A tapflow personal access token's shape (`api/tokens.ts`): checked before a token is sent anywhere. */
 export const PAT_PATTERN = /^tflw_pat_[0-9a-f]{64}$/
 
+/** A runner account's token (`api/runners.ts`): an Admin hands it to an AI coding agent or a CI job. It reserves,
+ *  installs and runs, and is stored and sent exactly as a personal access token is. */
+export const RUNNER_TOKEN_PATTERN = /^tflw_run_[0-9a-f]{64}$/
+
 /** Why the credentials file cannot be written as it is. Its message names the file and what to do. */
 export class CredentialFileError extends Error {}
 

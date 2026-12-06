@@ -443,6 +443,8 @@ describe('browser-inbound routing matches the protocol union', () => {
       'capture:observe-done': 'observing requestId sessionId',
       'capture:observe-error': 'message requestId sessionId',
       'capture:observation': 'landed? requestId sessionId touched?',
+      // Runner accounts: a message a runner-role socket may not send, answered rather than closed.
+      'runner:refused': 'message refusedType requestId? sessionId?',
     },
   }
 

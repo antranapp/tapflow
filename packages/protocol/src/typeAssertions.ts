@@ -27,7 +27,7 @@ import type {
   CaptureObserve, CaptureObserveDone, CaptureObserveError, CaptureObservation,
   NetworkRequestState,
   InputPosture, DevicePostures,
-  WatchStart, WatchStop, WatchStarted, WatchRefused, WatchHolderLeft, WatchEnded, WatchAction, SessionActivity,
+  WatchStart, WatchStop, WatchStarted, WatchRefused, RunnerRefused, WatchHolderLeft, WatchEnded, WatchAction, SessionActivity,
 } from './index.js'
 
 // ── must NOT compile ─────────────────────────────────────────────────────────
@@ -253,6 +253,7 @@ export const _WatchStart: WatchStart['type'] = 'watch:start'
 export const _WatchStop: WatchStop['type'] = 'watch:stop'
 export const _WatchStarted: WatchStarted['type'] = 'watch:started'
 export const _WatchRefused: WatchRefused['type'] = 'watch:refused'
+export const _RunnerRefused: RunnerRefused['type'] = 'runner:refused'
 export const _WatchHolderLeft: WatchHolderLeft['type'] = 'watch:holder-left'
 export const _WatchEnded: WatchEnded['type'] = 'watch:ended'
 export const _WatchAction: WatchAction['type'] = 'watch:action'

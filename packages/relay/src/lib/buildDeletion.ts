@@ -27,6 +27,9 @@ function chunked<T>(arr: T[]): T[][] {
  * delete on the recordings foreign key (`foreign_keys = ON`), and one without left every build file on disk.
  * Run records are a third dependent, and adding them to one path only would have rebuilt the same drift.
  *
+ * A runner's scratch build is the exception for its runs: they are detached (no build, the buildless 7 days) rather
+ * than deleted, in the same transaction, and their files are left alone.
+ *
  * Rows go in one transaction and files after it commits: a failed transaction leaves rows pointing at files
  * that still exist, where the opposite order could leave rows pointing at nothing. `alsoInTransaction` runs
  * inside it, for a caller whose own delete (the app row) must land with the builds or not at all.
@@ -41,20 +44,25 @@ export function deleteBuildsWithDependents(
   const select = <R>(sql: (ph: string) => string): R[] =>
     chunks.flatMap((chunk) => db.prepare(sql(chunk.map(() => '?').join(','))).all(...chunk) as R[])
 
+  // Runs of a scratch build are kept (detached below), so neither their rows nor their files are this delete's.
+  const deletedRuns = (ph: string) => `r.build_id IN (SELECT id FROM builds WHERE id IN (${ph}) AND scratch = 0)`
   const builds = select<{ file_path: string }>((ph) => `SELECT file_path FROM builds WHERE id IN (${ph})`)
   const recordings = select<{ filename: string }>((ph) => `SELECT filename FROM recordings WHERE build_id IN (${ph})`)
   const screenshots = select<{ screenshot_file: string }>((ph) => `
     SELECT f.screenshot_file FROM flow_run_flows f JOIN flow_runs r ON r.seq = f.run_seq
-    WHERE r.build_id IN (${ph}) AND f.screenshot_file IS NOT NULL`)
+    WHERE ${deletedRuns(ph)} AND f.screenshot_file IS NOT NULL`)
 
   const videos = select<{ file: string }>((ph) => `
     SELECT v.file FROM flow_run_videos v JOIN flow_runs r ON r.seq = v.run_seq
-    WHERE r.build_id IN (${ph}) AND v.evicted_at IS NULL`)
+    WHERE ${deletedRuns(ph)} AND v.evicted_at IS NULL`)
 
   db.transaction(() => {
     for (const chunk of chunks) {
       const ph = chunk.map(() => '?').join(',')
       db.prepare(`DELETE FROM recordings WHERE build_id IN (${ph})`).run(...chunk)
+      // A runner's scratch build lives a day, but what its runs found is the team's: they expire like a run with no build.
+      db.prepare(`UPDATE flow_runs SET build_id = NULL, delete_after = datetime('now', '+7 days')
+                  WHERE build_id IN (SELECT id FROM builds WHERE id IN (${ph}) AND scratch = 1)`).run(...chunk)
       // `flow_run_flows` and the run's videos go with it (ON DELETE CASCADE).
       db.prepare(`DELETE FROM flow_runs WHERE build_id IN (${ph})`).run(...chunk)
       db.prepare(`DELETE FROM builds WHERE id IN (${ph})`).run(...chunk)

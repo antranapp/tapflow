@@ -10,6 +10,7 @@ import {
   VideoTap,
   resolveToken,
   tokenRefusal,
+  RUNNER_TOKEN_PATTERN,
   isEligible,
   lookupBuild,
   refusedFlow,
@@ -576,6 +577,11 @@ export async function cmdFlowRun(files: string[], opts: FlowRunOptions): Promise
       tokens = resolveToken({ relayUrl, ...(opts.token !== undefined ? { explicit: opts.token } : {}), warn: (line) => console.error(line) })
     } catch (e) {
       envFail(`--relay is not a relay URL (${JSON.stringify(relayUrl)}): ${(e as Error).message} — use e.g. ws://localhost:4000`)
+    }
+    // A runner account never picks a device by name: the relay leases it one from the runner pool. Said here, before
+    // anything is recorded, rather than as the empty device list a runner's listing shows.
+    if (parallel === undefined && RUNNER_TOKEN_PATTERN.test(tokens.token)) {
+      envFail('a runner token leases its device from the runner pool: run with --parallel 1 (and --build or --platform)')
     }
     client = new RelayClient(relayUrl, tokens)
     try {
