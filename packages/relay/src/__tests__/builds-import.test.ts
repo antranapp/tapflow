@@ -182,6 +182,29 @@ describe('handleImportBuild against a local source', () => {
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM app_bundle_ids WHERE app_id = ?').get(mine)).toEqual({ n: 0 })
   })
 
+  it('a runner disabled while its import downloads gets 401, no build and no file', async () => {
+    let release!: () => void
+    const held = new Promise<void>((r) => { release = r })
+    srcHandler = (_q, res) => {
+      res.writeHead(200, { 'Content-Length': zipBytes.length })
+      const half = zipBytes.length >> 1
+      res.write(zipBytes.subarray(0, half))
+      void held.then(() => res.end(zipBytes.subarray(half)))
+    }
+    const before = buildCount()
+    const pending = importJson(relayPort, { Authorization: `Bearer ${RUNNER_TOKEN}` }, { url: `http://ci.test:${srcPort}/ImportedApp.app.zip` })
+    await new Promise((r) => setTimeout(r, 100))
+    getDb().prepare("UPDATE runners SET disabled_at = datetime('now') WHERE id = 1").run()
+    release()
+    try {
+      expect((await pending).status).toBe(401)
+      expect(buildCount()).toBe(before)
+      expect(storedFiles()).toEqual([])
+    } finally {
+      getDb().prepare('UPDATE runners SET disabled_at = NULL WHERE id = 1').run()
+    }
+  })
+
   it('a refused archive leaves no file and no row', async () => {
     srcHandler = (_q, res) => res.end('not a zip')
     const before = buildCount()

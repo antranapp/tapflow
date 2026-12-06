@@ -9,7 +9,7 @@ import busboy from 'busboy'
 import { androidSdkCandidates, findOnPath, hostExecutableName } from '@tapflowio/agent-core/utils'
 import { getDb } from '../db.js'
 import { parseBinaryPlist } from '../lib/binaryPlist.js'
-import { assertCanWrite, findUser, requireAuth, requireBuildOrRunnerAuth } from '../middleware/auth.js'
+import { assertCanWrite, findUser, requireAuth, requireBuildOrRunnerAuth, runnerOnRequest } from '../middleware/auth.js'
 import { runnerBuildFilter } from '../lib/buildVisibility.js'
 import { json, readJson, BodyTooLargeError } from '../router.js'
 import { pipeUpload, unlinkSafe, StorageFullError, assertDiskRoom } from '../lib/uploads.js'
@@ -829,6 +829,8 @@ export function handleUploadBuild(
       return json(res, 400, { error: fileError })
     }
     if (!savedPath) return json(res, 400, { error: 'File required' })
+    // As on import: a runner revoked while its file was arriving gets no build.
+    if (auth.runner && runnerOnRequest(req, res) === null) return unlinkSafe(savedPath, 'runner revoked during upload')
     const r = await ingestBuildFile(savedPath, originalName, fields, uploader)
     json(res, r.status, r.body)
   })
@@ -900,6 +902,9 @@ export async function handleImportBuild(
       unlinkSafe(savedPath, 'cancelled build import')
       return
     }
+    // A download can take minutes: a runner disabled, rotated or deleted meanwhile gets no build (a deleted one would
+    // also fail the insert's foreign key). `runnerOnRequest` answers the 401.
+    if (auth.runner && runnerOnRequest(req, res) === null) return unlinkSafe(savedPath, 'runner revoked during import')
     const r = await ingestBuildFile(savedPath, originalName, {
       label: optionalText(body.label),
       status: optionalText(body.status),
