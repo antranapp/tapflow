@@ -10,8 +10,10 @@ import { androidSdkCandidates, findOnPath, hostExecutableName } from '@tapflowio
 import { getDb } from '../db.js'
 import { parseBinaryPlist } from '../lib/binaryPlist.js'
 import { assertCanWrite, requireAuth, requireBuildAuth } from '../middleware/auth.js'
-import { json, readJson } from '../router.js'
+import { json, readJson, BodyTooLargeError } from '../router.js'
 import { pipeUpload, unlinkSafe, StorageFullError, assertDiskRoom } from '../lib/uploads.js'
+import { downloadBuild, ImportError } from '../lib/buildImport.js'
+import type { SafeDeps } from '../lib/safeHttp.js'
 import { deliverWebhooks } from '../lib/webhooks.js'
 import { deleteBuildsWithDependents, type BuildFileDirs } from '../lib/buildDeletion.js'
 import { clampLabel, cleanBuildText, overrideOf, withBinary, MAX_BUILD_TEXT } from '../lib/buildVersion.js'
@@ -34,6 +36,16 @@ export function buildFileKind(filename: string): BuildFileKind {
 }
 
 /** 알려진 아카이브 확장자를 벗긴 베이스 이름(메타 부재 시 앱 이름 폴백용). */
+/** Why a build file of this kind is refused, or null when it is accepted. Shared by upload and URL import. */
+export function fileKindError(kind: BuildFileKind): string | null {
+  switch (kind) {
+    case 'ipa': return 'iOS simulator builds must be in .app.zip or .tar.gz format. Zip (or tar.gz, e.g. an EAS simulator build) the .app directory built for iphonesimulator and upload it.'
+    case 'aab': return 'Android emulator installs require an .apk. Build an .apk (not .aab) and upload it.'
+    case 'unknown': return 'Only .app.zip / .tar.gz (iOS) or .apk (Android) files allowed'
+    default: return null
+  }
+}
+
 function stripArchiveExt(filename: string): string {
   const base = path.basename(filename)
   const lower = base.toLowerCase()
@@ -762,18 +774,9 @@ export function handleUploadBuild(
     originalName = info.filename ?? ''
     const kind = buildFileKind(originalName)
 
-    if (kind === 'ipa') {
-      fileError = 'iOS simulator builds must be in .app.zip or .tar.gz format. Zip (or tar.gz, e.g. an EAS simulator build) the .app directory built for iphonesimulator and upload it.'
-      stream.resume()
-      return
-    }
-    if (kind === 'aab') {
-      fileError = 'Android emulator installs require an .apk. Build an .apk (not .aab) and upload it.'
-      stream.resume()
-      return
-    }
-    if (kind === 'unknown') {
-      fileError = 'Only .app.zip / .tar.gz (iOS) or .apk (Android) files allowed'
+    const refusal = fileKindError(kind)
+    if (refusal) {
+      fileError = refusal
       stream.resume()
       return
     }
@@ -807,6 +810,84 @@ export function handleUploadBuild(
 
   bb.on('error', () => json(res, 500, { error: 'Upload failed' }))
   req.pipe(bb)
+}
+
+const IMPORT_STALL_MS = 60_000
+
+/** `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS`, 600 when unset or not a positive number. Read per call, like the size cap. */
+function importTimeoutMs(): number {
+  const v = Number(process.env.TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS)
+  return Number.isFinite(v) && v > 0 ? v * 1000 : 600_000
+}
+
+interface ImportBody {
+  url?: unknown; filename?: unknown; authorization?: unknown
+  label?: unknown; status?: unknown; version_name?: unknown; build_number?: unknown; app_id?: unknown
+}
+
+const optionalText = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
+
+/**
+ * `POST /api/v1/builds/import`: the relay downloads the build from `url` and stores it as an upload would. The
+ * request stays open for the download; a caller behind a proxy with a short request timeout downloads the file
+ * itself and uploads it instead.
+ */
+export async function handleImportBuild(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  uploadsDir: string,
+  deps: SafeDeps & { stallMs?: number; totalMs?: number } = {},
+): Promise<void> {
+  const auth = requireBuildAuth(req, res)
+  if (!auth || !assertCanWrite(res, auth.userId)) return
+  let body: ImportBody
+  try {
+    body = await readJson<ImportBody>(req)
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) throw err
+    return json(res, 400, { error: 'Body must be JSON' })
+  }
+  if (body === null || typeof body !== 'object' || typeof body.url !== 'string' || body.url.trim() === '') {
+    return json(res, 400, { error: 'url is required' })
+  }
+  const appId = typeof body.app_id === 'number' ? String(body.app_id) : optionalText(body.app_id)
+
+  // The caller going away ends the download: the body is read by now, so 'close' on the response is the signal.
+  const caller = new AbortController()
+  const onClose = () => { if (!res.writableEnded) caller.abort() }
+  res.on('close', onClose)
+  try {
+    const { savedPath, originalName } = await downloadBuild({
+      url: body.url.trim(),
+      authorization: optionalText(body.authorization),
+      filename: optionalText(body.filename),
+      destDir: path.join(uploadsDir, 'builds'),
+      maxBytes: maxBuildUploadBytes(),
+      stallMs: deps.stallMs ?? IMPORT_STALL_MS,
+      totalMs: deps.totalMs ?? importTimeoutMs(),
+      refuseName: (name) => fileKindError(buildFileKind(name)),
+      signal: caller.signal,
+      lookup: deps.lookup,
+      isBlocked: deps.isBlocked,
+    })
+    if (caller.signal.aborted) {
+      unlinkSafe(savedPath, 'cancelled build import')
+      return
+    }
+    const r = await ingestBuildFile(savedPath, originalName, {
+      label: optionalText(body.label),
+      status: optionalText(body.status),
+      version_name: optionalText(body.version_name),
+      build_number: optionalText(body.build_number),
+      app_id: appId,
+    }, auth.userId)
+    json(res, r.status, r.body)
+  } catch (err) {
+    if (!(err instanceof ImportError)) throw err
+    if (!res.writableEnded && !caller.signal.aborted) json(res, err.status, { error: err.message })
+  } finally {
+    res.off('close', onClose)
+  }
 }
 
 // Fall back to 7 when the env var is missing or malformed; a NaN here would make

@@ -1,0 +1,195 @@
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import http from 'http'
+import net from 'net'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import { RelayServer } from '../RelayServer'
+import { initDb, getDb, closeDb } from '../db'
+import { makePasswordHash } from '../api/auth'
+import { signJwt, hashPat } from '../middleware/auth'
+import { handleImportBuild, handleUploadBuild } from '../api/builds'
+import { isBlockedAddress } from '../lib/webhookUrl'
+import type { LookupFn } from '../lib/safeHttp'
+import { makeAppZip } from './helpers/zipFixture'
+import { assertArchiveTools } from './helpers/archivePrereqs'
+
+const XML_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.imported</string>
+  <key>CFBundleShortVersionString</key><string>3.0.0</string>
+  <key>CFBundleVersion</key><string>7</string>
+  <key>CFBundleDisplayName</key><string>Imported App</string>
+</dict></plist>`
+
+const LOOPBACK: LookupFn = async () => [{ address: '127.0.0.1', family: 4 }]
+const permitLoopback = (ip: string) => ip !== '127.0.0.1' && isBlockedAddress(ip)
+
+const DEV_COOKIE = () => `tapflow_token=${signJwt({ userId: 1, email: 'dev@example.com', role: 'Developer' })}`
+const VIEWER_COOKIE = () => `tapflow_token=${signJwt({ userId: 2, email: 'viewer@example.com', role: 'Viewer' })}`
+const VIEW_PAT = 'tflw_pat_import_view_only'
+
+type Reply = { status: number; body: Record<string, unknown> }
+
+function send(port: number, method: string, urlPath: string, headers: Record<string, string>, body: Buffer | string): Promise<Reply> {
+  const data = typeof body === 'string' ? Buffer.from(body) : body
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port, path: urlPath, method, headers: { ...headers, 'Content-Length': data.length } }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (c: Buffer) => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString() || '{}') as Record<string, unknown> }))
+    })
+    req.on('error', reject)
+    req.end(data)
+  })
+}
+
+const importJson = (port: number, headers: Record<string, string>, payload: unknown) =>
+  send(port, 'POST', '/api/v1/builds/import', { 'Content-Type': 'application/json', ...headers }, JSON.stringify(payload))
+
+function listen(server: net.Server): Promise<number> {
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve((server.address() as net.AddressInfo).port)))
+}
+const close = (s: http.Server) => { s.closeAllConnections(); return new Promise<void>((r) => s.close(() => r())) }
+
+let dbDir: string
+let fixtureDir: string
+let uploadsDir: string
+let zipBytes: Buffer
+
+beforeAll(() => {
+  assertArchiveTools(['unzip'])
+  dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tapflow-import-db-'))
+  fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tapflow-import-fix-'))
+  initDb(path.join(dbDir, 'test.db'))
+  const db = getDb()
+  db.prepare('INSERT INTO users (id, email, display_name, role, password_hash) VALUES (?, ?, ?, ?, ?)')
+    .run(1, 'dev@example.com', 'Dev', 'Developer', makePasswordHash('password123'))
+  db.prepare('INSERT INTO users (id, email, display_name, role, password_hash) VALUES (?, ?, ?, ?, ?)')
+    .run(2, 'viewer@example.com', 'Viewer', 'Viewer', makePasswordHash('password123'))
+  db.prepare('INSERT INTO personal_access_tokens (user_id, name, token_hash, scope) VALUES (?, ?, ?, ?)')
+    .run(1, 'view', hashPat(VIEW_PAT), 'view')
+  zipBytes = fs.readFileSync(makeAppZip(fixtureDir, 'ImportedApp', XML_PLIST))
+})
+
+afterAll(() => {
+  closeDb()
+  if (dbDir) fs.rmSync(dbDir, { recursive: true, force: true })
+  if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true })
+})
+
+beforeEach(() => { uploadsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tapflow-import-up-')) })
+afterEach(() => { fs.rmSync(uploadsDir, { recursive: true, force: true }) })
+
+const storedFiles = () => {
+  const dir = path.join(uploadsDir, 'builds')
+  return fs.existsSync(dir) ? fs.readdirSync(dir) : []
+}
+const buildCount = () => (getDb().prepare('SELECT COUNT(*) AS n FROM builds').get() as { n: number }).n
+
+describe('POST /api/v1/builds/import through RelayServer', () => {
+  let server: RelayServer
+  let port: number
+
+  beforeEach(async () => {
+    server = new RelayServer({ port: 0, uploadsDir })
+    await server.start()
+    port = (server.address() as { port: number }).port
+  })
+  afterEach(async () => { await server.stop() })
+
+  it('is routed and judges the destination with the real rules', async () => {
+    const r = await importJson(port, { Cookie: DEV_COOKIE() }, { url: 'http://169.254.169.254/MyApp.app.zip' })
+    expect(r.status).toBe(400)
+    expect(String(r.body.error)).toMatch(/metadata/)
+  })
+
+  it('missing url is 400', async () => {
+    const r = await importJson(port, { Cookie: DEV_COOKIE() }, { filename: 'a.apk' })
+    expect(r).toEqual({ status: 400, body: { error: 'url is required' } })
+  })
+
+  it('a Viewer gets 403', async () => {
+    const r = await importJson(port, { Cookie: VIEWER_COOKIE() }, { url: 'https://example.com/a.apk' })
+    expect(r.status).toBe(403)
+  })
+
+  it('a PAT without builds:write gets 403', async () => {
+    const r = await importJson(port, { Authorization: `Bearer ${VIEW_PAT}` }, { url: 'https://example.com/a.apk' })
+    expect(r.status).toBe(403)
+  })
+
+  it('no credential gets 401', async () => {
+    const r = await importJson(port, {}, { url: 'https://example.com/a.apk' })
+    expect(r.status).toBe(401)
+  })
+})
+
+describe('handleImportBuild against a local source', () => {
+  let relay: http.Server
+  let relayPort: number
+  let src: http.Server
+  let srcPort: number
+  let srcHandler: http.RequestListener
+
+  beforeEach(async () => {
+    relay = http.createServer((req, res) => {
+      if (req.url === '/api/v1/builds/import') {
+        void handleImportBuild(req, res, uploadsDir, { lookup: LOOPBACK, isBlocked: permitLoopback, stallMs: 2000, totalMs: 5000 })
+      } else {
+        handleUploadBuild(req, res, uploadsDir)
+      }
+    })
+    relayPort = await listen(relay)
+    srcHandler = (_q, res) => { res.writeHead(200, { 'Content-Length': zipBytes.length }); res.end(zipBytes) }
+    src = http.createServer((q, res) => srcHandler(q, res))
+    srcPort = await listen(src)
+  })
+  afterEach(async () => { await close(relay); await close(src) })
+
+  it('returns the same 201 shape as an upload of the same file', async () => {
+    const boundary = 'IMP'
+    const multipart = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="ImportedApp.app.zip"\r\nContent-Type: application/zip\r\n\r\n`),
+      zipBytes,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ])
+    const uploaded = await send(relayPort, 'POST', '/api/v1/builds', { 'Content-Type': `multipart/form-data; boundary=${boundary}`, Cookie: DEV_COOKIE() }, multipart)
+    const imported = await importJson(relayPort, { Cookie: DEV_COOKIE() }, {
+      url: `http://ci.test:${srcPort}/artifacts/ImportedApp.app.zip?sig=x`, label: 'task-123', app_id: uploaded.body.app_id,
+    })
+    expect(uploaded.status).toBe(201)
+    expect(imported.status).toBe(201)
+    expect(Object.keys(imported.body).sort()).toEqual(Object.keys(uploaded.body).sort())
+    expect(imported.body).toMatchObject({ bundle_id: 'com.example.imported', version_name: '3.0.0', build_number: '7', platform: 'ios', version_label: 'task-123', app_id: uploaded.body.app_id })
+    const row = getDb().prepare('SELECT bundle_id FROM builds_effective WHERE id = ?').get(imported.body.id) as { bundle_id: string } | undefined
+    expect(row?.bundle_id).toBe('com.example.imported')
+  })
+
+  it('a refused archive leaves no file and no row', async () => {
+    srcHandler = (_q, res) => res.end('not a zip')
+    const before = buildCount()
+    const r = await importJson(relayPort, { Cookie: DEV_COOKIE() }, { url: `http://ci.test:${srcPort}/Broken.app.zip` })
+    expect(r.status).toBe(400)
+    expect(storedFiles()).toEqual([])
+    expect(buildCount()).toBe(before)
+  })
+
+  it('client abort removes partial file', async () => {
+    let hit!: () => void
+    const sourceHit = new Promise<void>((r) => { hit = r })
+    srcHandler = (_q, res) => { res.writeHead(200); res.write('x'.repeat(64)); hit() }
+    const before = buildCount()
+    const body = JSON.stringify({ url: `http://ci.test:${srcPort}/Slow.app.zip` })
+    const req = http.request({ hostname: '127.0.0.1', port: relayPort, path: '/api/v1/builds/import', method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), Cookie: DEV_COOKIE() } })
+    req.on('error', () => {})
+    req.end(body)
+    await sourceHit
+    await new Promise((r) => setTimeout(r, 50))
+    req.destroy()
+    const deadline = Date.now() + 1000
+    while (storedFiles().length > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+    expect(storedFiles()).toEqual([])
+    expect(buildCount()).toBe(before)
+  })
+})

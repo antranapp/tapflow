@@ -124,7 +124,7 @@ function sniffImageFormat(buf: Buffer): 'png' | 'jpeg' | null {
 }
 import { handleVerifyReset, handleDoReset, handleSendMemberReset } from './api/passwordReset.js'
 import { EMAIL_KEY_SQL } from './lib/email.js'
-import { handleListBuilds, handleGetBuild, handleUpdateBuild, handleUploadBuild, handleScheduleBuildDeletion, handleCancelBuildDeletion, purgeExpiredBuilds } from './api/builds.js'
+import { handleListBuilds, handleGetBuild, handleUpdateBuild, handleUploadBuild, handleImportBuild, handleScheduleBuildDeletion, handleCancelBuildDeletion, purgeExpiredBuilds } from './api/builds.js'
 import type { BuildFileDirs } from './lib/buildDeletion.js'
 import { handleListApps, handleCreateApp, handleUpdateApp, handleDeleteApp, handleMergeApp, handleSplitApp } from './api/apps.js'
 import { handleDeviceFavourite, handlePutDevicePrefs, withDevicePrefs } from './api/devicePrefs.js'
@@ -689,6 +689,8 @@ export class RelayServer {
     this.router.post('/api/v1/builds/:id/schedule-deletion', handleScheduleBuildDeletion)
     this.router.delete('/api/v1/builds/:id/schedule-deletion', handleCancelBuildDeletion)
     this.router.post('/api/v1/builds', (req, res) => handleUploadBuild(req, res, u))
+    // No POST route takes `/api/v1/builds/:id`, so this path is not captured by one (see build-download below).
+    this.router.post('/api/v1/builds/import', (req, res) => handleImportBuild(req, res, u))
     // **Deliberately not under `/api/v1/builds/`.** `:id` compiles to `([^/]+)` and the router
     // returns on the first registered match, so `/api/v1/builds/download` is captured by
     // `/api/v1/builds/:id` as `id="download"` — `requireBuildAuth` then answers 401 to a ticketed
