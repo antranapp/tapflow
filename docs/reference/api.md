@@ -19,7 +19,7 @@ Only the endpoints below accept a personal access token (PAT), and they accept t
 | `view` | `GET /apps`, `GET` under `/runs`, `GET /sessions/:sessionId/screenshot`, `GET /sessions/:sessionId/ui-tree`, `POST /sessions/:sessionId/reach`, files under `/uploads/` (at the relay root, not under `/api/v1/`), device-session WebSockets opened from a remote machine |
 | `agent` | A remote agent's WebSocket connection, accepted only while the member who issued the token is an Admin |
 
-**Runner tokens.** A runner token (`Authorization: Bearer tflw_run_<token>`) belongs to a [runner](#runners), not to a person, and is not a PAT. It is accepted only by `POST /builds`, `GET /builds`, `GET /builds/:id`, writing run records (`POST` under `/runs`), `GET /sessions/:sessionId/screenshot`, `GET /sessions/:sessionId/ui-tree`, `POST /sessions/:sessionId/reach` (only for a device the runner leased) and `GET /runner`. Every other endpoint that requires authentication returns `401`.
+**Runner tokens.** A runner token (`Authorization: Bearer tflw_run_<token>`) belongs to a [runner](#runners), not to a person, and is not a PAT. It is accepted only by `POST /builds`, `POST /builds/import`, `GET /builds`, `GET /builds/:id`, writing run records (`POST` under `/runs`), `GET /sessions/:sessionId/screenshot`, `GET /sessions/:sessionId/ui-tree`, `POST /sessions/:sessionId/reach` (only for a device the runner leased) and `GET /runner`. Every other endpoint that requires authentication returns `401`.
 
 **Roles.** A call made with a PAT is held to its owner's current role. Viewer is read-only: uploading, updating or scheduling deletion of a build, creating, renaming or deleting an app, every webhook endpoint and writing run records return `403` for a Viewer. Reading builds and posting comments work for a Viewer too. The endpoints that check roles read the role on every request, so a role change applies there without signing in again or issuing a new token.
 
@@ -408,7 +408,7 @@ Only `file` is required; every other field is optional.
 
 ### `POST /api/v1/builds/import`
 
-Have the relay download a build from a URL and store it as `POST /api/v1/builds` would. Use it when the build is already in storage the relay can reach, such as a pre-signed S3 or GCS link, and whatever triggers the import cannot upload the file itself. The same roles and token scope as an upload apply: a Viewer gets `403`, and a PAT needs `builds:write`.
+Have the relay download a build from a URL and store it as `POST /api/v1/builds` would. Use it when the build is already in storage the relay can reach, such as a pre-signed S3 or GCS link, and whatever triggers the import cannot upload the file itself. The same roles and token scope as an upload apply: a Viewer gets `403`, a PAT needs `builds:write`, and a [runner token](#runners) stores a scratch build.
 
 ```
 Content-Type: application/json
@@ -829,7 +829,7 @@ Takes a runner token. Returns the runner it belongs to; `tapflow token set` chec
 
 ### What a runner token changes elsewhere
 
-- `POST /builds` stores a **scratch build**: deleted after a day, left out of people's build lists, and never an app's latest build. It goes to the app that owns its bundle ID, whatever `app_id` says, and changes nothing about that app. When no app owns the ID, a new app is created, and it appears in App Center with no builds. When it is deleted, the runs that used it are kept for 7 days, like a run with no build.
+- `POST /builds` and `POST /builds/import` store a **scratch build**: deleted after a day, left out of people's build lists, and never an app's latest build. It goes to the app that owns its bundle ID, whatever `app_id` says, and changes nothing about that app. When no app owns the ID, a new app is created, and it appears in App Center with no builds. When it is deleted, the runs that used it are kept for 7 days, like a run with no build.
 - `GET /builds` and `GET /builds/:id` return release builds and the runner's own scratch builds. With a person's credential, `GET /builds` leaves scratch builds out; an Admin can list them with `?scratch=1`. A runner's `GET /builds` has `uploader: null` on every build, so it does not learn who on the team uploaded what.
 - A run a runner records has no `created_by`, shows as `runner: <label>`, and only that runner can write to it.
 - A device is in the runner pool when an Admin sets `runnerPool: true` with `PUT /api/v1/device-prefs`. A runner's lease considers only those devices.

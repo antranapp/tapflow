@@ -19,7 +19,7 @@ description: "tapflow REST API 전체 레퍼런스(/api/v1): 인증, 초대, 비
 | `view` | `GET /apps`, `GET /runs` 아래, `GET /sessions/:sessionId/screenshot`, `GET /sessions/:sessionId/ui-tree`, `POST /sessions/:sessionId/reach`, `/uploads/` 아래 파일(`/api/v1/`이 아닌 릴레이 루트 경로), 원격에서 여는 기기 세션 WebSocket |
 | `agent` | 원격 에이전트의 WebSocket 연결. 토큰을 발급한 팀원이 Admin인 동안에만 받습니다 |
 
-**러너 토큰.** 러너 토큰(`Authorization: Bearer tflw_run_<token>`)은 사람이 아닌 [러너](#runners)의 토큰이며 PAT가 아닙니다. `POST /builds`, `GET /builds`, `GET /builds/:id`, 실행 기록 쓰기(`POST /runs` 아래), `GET /sessions/:sessionId/screenshot`, `GET /sessions/:sessionId/ui-tree`, `POST /sessions/:sessionId/reach`(러너가 임대한 기기만), `GET /runner`에서만 받습니다. 인증이 필요한 다른 엔드포인트는 모두 `401`을 돌려줍니다.
+**러너 토큰.** 러너 토큰(`Authorization: Bearer tflw_run_<token>`)은 사람이 아닌 [러너](#runners)의 토큰이며 PAT가 아닙니다. `POST /builds`, `POST /builds/import`, `GET /builds`, `GET /builds/:id`, 실행 기록 쓰기(`POST /runs` 아래), `GET /sessions/:sessionId/screenshot`, `GET /sessions/:sessionId/ui-tree`, `POST /sessions/:sessionId/reach`(러너가 임대한 기기만), `GET /runner`에서만 받습니다. 인증이 필요한 다른 엔드포인트는 모두 `401`을 돌려줍니다.
 
 **역할.** PAT로 호출해도 토큰 주인의 현재 역할이 적용됩니다. Viewer는 읽기 전용이라 빌드 업로드·수정·삭제 예약, 앱 생성·수정·삭제, 웹훅 엔드포인트 전체, 실행 기록 쓰기에서 `403`을 받습니다. 빌드 조회와 댓글 작성은 Viewer도 할 수 있습니다. 역할을 확인하는 엔드포인트는 요청마다 역할을 다시 읽으므로 역할을 바꾸면 다시 로그인하거나 토큰을 새로 만들지 않아도 바로 적용됩니다.
 
@@ -408,7 +408,7 @@ Authorization: Bearer tflw_pat_<token>  (또는 세션 쿠키)
 
 ### `POST /api/v1/builds/import`
 
-릴레이가 URL에서 빌드를 내려받아 `POST /api/v1/builds`와 똑같이 저장합니다. 빌드가 이미 릴레이가 닿는 저장소(미리 서명된 S3·GCS 링크 등)에 있고, 가져오기를 요청하는 쪽이 파일을 직접 올릴 수 없을 때 씁니다. 역할과 토큰 범위는 업로드와 같습니다. Viewer는 `403`을 받고, PAT에는 `builds:write`가 필요합니다.
+릴레이가 URL에서 빌드를 내려받아 `POST /api/v1/builds`와 똑같이 저장합니다. 빌드가 이미 릴레이가 닿는 저장소(미리 서명된 S3·GCS 링크 등)에 있고, 가져오기를 요청하는 쪽이 파일을 직접 올릴 수 없을 때 씁니다. 역할과 토큰 범위는 업로드와 같습니다. Viewer는 `403`을 받고, PAT에는 `builds:write`가 필요하며, [러너 토큰](#runners)으로 부르면 스크래치 빌드로 저장합니다.
 
 ```
 Content-Type: application/json
@@ -829,7 +829,7 @@ Body (JSON):
 
 ### 러너 토큰이 바꾸는 다른 동작
 
-- `POST /builds`는 **스크래치 빌드**로 저장합니다. 하루 뒤 지워지고, 사람의 빌드 목록에 나오지 않고, 앱의 최신 빌드가 되지 않습니다. `app_id`와 상관없이 번들 ID를 가진 앱으로 가며, 그 앱은 바꾸지 않습니다. 번들 ID를 가진 앱이 없으면 새 앱을 만들고, 이 앱은 App Center에 빌드 없이 나옵니다. 지워질 때 그 빌드를 쓴 실행 기록은 빌드 없는 실행처럼 7일 동안 남습니다.
+- `POST /builds`와 `POST /builds/import`는 **스크래치 빌드**로 저장합니다. 하루 뒤 지워지고, 사람의 빌드 목록에 나오지 않고, 앱의 최신 빌드가 되지 않습니다. `app_id`와 상관없이 번들 ID를 가진 앱으로 가며, 그 앱은 바꾸지 않습니다. 번들 ID를 가진 앱이 없으면 새 앱을 만들고, 이 앱은 App Center에 빌드 없이 나옵니다. 지워질 때 그 빌드를 쓴 실행 기록은 빌드 없는 실행처럼 7일 동안 남습니다.
 - `GET /builds`와 `GET /builds/:id`는 릴리스 빌드와 그 러너의 스크래치 빌드를 돌려줍니다. 사람의 자격 증명으로 `GET /builds`를 부르면 스크래치 빌드는 빠지고, Admin은 `?scratch=1`로 볼 수 있습니다. 러너가 부른 `GET /builds`는 모든 빌드의 `uploader`가 `null`이라, 팀의 누가 무엇을 올렸는지 알 수 없습니다.
 - 러너가 남긴 실행 기록은 `created_by`가 없고 `runner: <label>`로 표시되며, 그 러너만 쓸 수 있습니다.
 - Admin이 `PUT /api/v1/device-prefs`로 `runnerPool: true`를 설정한 기기가 러너 풀입니다. 러너의 임대는 이 기기만 봅니다.
