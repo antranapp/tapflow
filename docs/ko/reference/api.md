@@ -32,7 +32,7 @@ description: "/api/v1 아래의 tapflow REST API 전체 레퍼런스입니다. �
 
 인증이 필요한 엔드포인트는 위 표와 아래 러너 토큰 목록에 없으면 쿠키가 필요합니다. 쿠키와 PAT를 함께 보내면 스코프에 따라 어느 쪽을 쓸지 정합니다. `builds:write` 엔드포인트는 유효한 PAT로 판단하고 쿠키는 보지 않으므로 그 스코프가 없는 PAT는 유효한 쿠키가 함께 있어도 `403`을 받습니다. `view` 엔드포인트는 유효한 쿠키로 판단하고 PAT는 보지 않습니다. 알 수 없거나 폐기되었거나 만료된 PAT는 인증 정보가 없는 것으로 취급하므로 유효한 쿠키도 함께 보내지 않으면 릴레이가 `401`을 반환합니다.
 
-**러너 토큰.** 러너 토큰(`Authorization: Bearer tflw_run_<token>`)은 사람이 아닌 [러너](#runners)의 토큰이며 PAT가 아닙니다. REST API는 `POST /builds`, `POST /builds/import`, `GET /builds`, `GET /builds/:id`, `/runs` 아래의 모든 `POST`, [세션 엔드포인트 세 개](#세션-sessions), `GET /runner`에서 러너 토큰을 받습니다. 세션 엔드포인트는 러너가 임대하지 않은 기기에 `403`을 반환합니다. 인증이 필요한 다른 REST 엔드포인트에 러너 토큰을 보내면 `401`을 반환합니다. 기기 세션 WebSocket도 러너 토큰으로 인증합니다.
+**러너 토큰.** 러너 토큰(`Authorization: Bearer tflw_run_<token>`)은 사람이 아닌 [러너](#runners)의 토큰이며 PAT가 아닙니다. REST API는 `POST /builds`, `POST /builds/import`, `GET /builds`, `GET /builds/:id`, `/runs` 아래의 모든 `POST`, [세션 엔드포인트 세 개](#세션-sessions), `GET /runner`에서 러너 토큰을 받습니다. 세션이 있어도 러너가 임대하지 않은 기기에는 세 엔드포인트 모두 `403`을 반환합니다. 인증이 필요한 다른 REST 엔드포인트에 러너 토큰만 보내면 `401`을 반환합니다. 기기 세션 WebSocket도 러너 토큰으로 인증합니다.
 
 쿠키를 사용하고 `Authorization` 헤더 없이 무언가를 변경하는 요청은 `Origin` 헤더가 릴레이에서 허용하지 않는 사이트를 가리키면 `403`으로 거부합니다. `GET`, `HEAD`, `OPTIONS`를 제외한 모든 메서드가 여기에 해당합니다. PAT를 보내는 스크립트에는 영향을 주지 않습니다.
 
