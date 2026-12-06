@@ -7,6 +7,7 @@ import {
   WS_SCOPE_REASON,
   WS_AGENT_OWNER_REASON,
   WS_TOKEN_GONE_REASON,
+  WS_RUNNER_REJECT_REASON,
   AGENT_SCOPE,
   type SocketPrincipal,
 } from '../lib/connectionAuth'
@@ -122,6 +123,16 @@ describe('revalidatePrincipal', () => {
   const pat: SocketPrincipal = { via: 'pat', userId: 1, patId: 9 }
   const live = (scopes: string[], ownerRole = 'Admin') => ({ userPasswordVersion: 'v1', pat: { scopes, ownerRole } })
 
+  it.each([
+    [true, null],
+    [false, WS_RUNNER_REJECT_REASON],
+    [undefined, WS_RUNNER_REJECT_REASON],
+  ] as const)('rechecks a runner socket when its token liveness is %s', (runnerTokenLive, reason) => {
+    const runner: SocketPrincipal = { via: 'runner', runnerId: 2, tokenId: 7 }
+    const current = { userPasswordVersion: null, pat: null, runnerTokenLive }
+    expect(revalidatePrincipal(runner, 'runner', current, now)).toBe(reason)
+  })
+
   it('a live cookie stays open', () => {
     expect(revalidatePrincipal(cookie, 'browser', { userPasswordVersion: 'v1', pat: null }, now)).toBeNull()
   })
@@ -175,6 +186,15 @@ describe('isAffectedBy', () => {
   const cookie: SocketPrincipal = { via: 'cookie', userId: 2, pwv: 'v' }
   const pat: SocketPrincipal = { via: 'pat', userId: 2, patId: 7 }
   const otherPat: SocketPrincipal = { via: 'pat', userId: 2, patId: 8 }
+  const runner: SocketPrincipal = { via: 'runner', runnerId: 2, tokenId: 7 }
+  const otherRunner: SocketPrincipal = { via: 'runner', runnerId: 3, tokenId: 8 }
+
+  it('a runner account change reaches its sockets even when a member has the same numeric id', () => {
+    const change = { runnerId: 2, scope: 'runner' } as const
+    expect([runner, otherRunner, cookie, pat].map((principal) => isAffectedBy(principal, change)))
+      .toEqual([true, false, false, false])
+    expect(isAffectedBy(runner, { userId: 2 })).toBe(false)
+  })
 
   it('a change to the whole member reaches every socket of theirs, and no one else\'s', () => {
     expect([cookie, pat, otherPat].map((p) => isAffectedBy(p, { userId: 2 }))).toEqual([true, true, true])

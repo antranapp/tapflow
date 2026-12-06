@@ -18,6 +18,10 @@ import {
   findPat,
   touchPat,
   requireBuildAuth,
+  requireBuildOrRunnerAuth,
+  requireViewOrRunnerAuth,
+  findRunnerToken,
+  verifyRunnerToken,
 } from '../middleware/auth.js'
 import type { AuthContext } from '../middleware/auth.js'
 import { AuthError } from '@tapflowio/agent-core'
@@ -85,6 +89,62 @@ function seedPat(userId: number, scope: string, expiresAt: string | null = null)
 }
 const lastUsed = (id: number) =>
   (getDb().prepare('SELECT last_used_at FROM personal_access_tokens WHERE id = ?').get(id) as { last_used_at: string | null }).last_used_at
+
+describe('runner credentials', () => {
+  const token = 'tflw_run_auth_test'
+
+  beforeEach(() => {
+    getDb().prepare('DELETE FROM runners').run()
+  })
+
+  function seedRunner() {
+    const db = getDb()
+    const runner = db.prepare('INSERT INTO runners (label) VALUES (?)').run('CI runner')
+    const runnerId = Number(runner.lastInsertRowid)
+    const row = db.prepare('INSERT INTO runner_tokens (runner_id, token_hash) VALUES (?, ?)')
+      .run(runnerId, hashPat(token))
+    return { runnerId, tokenId: Number(row.lastInsertRowid), label: 'CI runner' }
+  }
+
+  it.each([
+    ['build', requireBuildOrRunnerAuth],
+    ['view', requireViewOrRunnerAuth],
+  ] as const)('authenticates the runner on a %s route even alongside a valid session cookie', (_scope, authenticate) => {
+    const runner = seedRunner()
+    const req = makeReq({ ...cookieOf(SAMPLE), authorization: `Bearer ${token}` })
+    expect(authenticate(req, makeRes())).toEqual({ runner })
+
+    const row = getDb().prepare('SELECT last_used_at FROM runner_tokens WHERE id = ?').get(runner.tokenId)
+    expect(row).toEqual({ last_used_at: expect.any(String) })
+  })
+
+  it.each([
+    ['build', requireBuildOrRunnerAuth],
+    ['view', requireViewOrRunnerAuth],
+  ] as const)('rejects a revoked runner on a %s route even alongside a valid session cookie', (_scope, authenticate) => {
+    const runner = seedRunner()
+    getDb().prepare('DELETE FROM runner_tokens WHERE id = ?').run(runner.tokenId)
+    const res = makeRes()
+    const req = makeReq({ ...cookieOf(SAMPLE), authorization: `Bearer ${token}` })
+
+    expect(authenticate(req, res)).toBeNull()
+    expect(res._calls).toHaveLength(1)
+    expect(res._calls[0].status).toBe(401)
+  })
+
+  it('stops recognizing a socket token by id when its runner is disabled', () => {
+    const runner = seedRunner()
+    expect(findRunnerToken(runner.tokenId)).toEqual(runner)
+    getDb().prepare("UPDATE runners SET disabled_at = datetime('now') WHERE id = ?").run(runner.runnerId)
+    expect(findRunnerToken(runner.tokenId)).toBeNull()
+  })
+
+  it('recognizes runner tokens only in the authorization header', () => {
+    const runner = seedRunner()
+    expect(verifyRunnerToken(makeReq({ authorization: `Bearer ${token}` }))).toEqual(runner)
+    expect(verifyRunnerToken(makeReq({ cookie: `tapflow_token=${token}` }))).toBeNull()
+  })
+})
 
 // --- JWT ---
 

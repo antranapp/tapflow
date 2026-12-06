@@ -8,6 +8,7 @@ on:
       - 'v*.*.*'
       - 'v*.*.*-*'
   pull_request:
+    branches-ignore: [develop]
 
 # The build job needs only to read the tree; `merge` raises its own to push to GHCR.
 permissions:
