@@ -268,6 +268,61 @@ describe('runner accounts', () => {
     expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([])
   })
 
+  // ── merge and split: a scratch build follows its bundle ID ─────────────────
+
+  it('merge moves scratch builds with the bundle ID, whatever their platform, and leaves no app behind', async () => {
+    const r = await createRunner('a')
+    const db = getDb()
+    // An app that uses one ID on both platforms but has only its iOS side registered; a runner uploaded its APK.
+    const src = (await call(port, 'POST', '/api/v1/apps', admin, { name: 'Src', bundle_id_key: 'com.rn.app', platform: 'ios' })).body.id as number
+    const dst = (await call(port, 'POST', '/api/v1/apps', admin, { name: 'Dst', bundle_id_key: 'com.dst.android', platform: 'android' })).body.id as number
+    const scratchBuild = (platform: string, bundle: string, appId: number) => Number(db.prepare(
+      `INSERT INTO builds (app_id, file_path, platform, bundle_id, scratch, runner_id) VALUES (?, '/x', ?, ?, 1, ?)`,
+    ).run(appId, platform, bundle, r.id).lastInsertRowid)
+    const apk = scratchBuild('android', 'com.rn.app', src)
+    const ipa = scratchBuild('ios', 'com.rn.app', src)
+
+    const m = await call(port, 'POST', `/api/v1/apps/${dst}/merge`, admin, { fromAppId: src, platform: 'ios' })
+    expect(m.status).toBe(200)
+    expect(m.body.removedAppId).toBe(src)
+    const appOf = (id: number) => (db.prepare('SELECT app_id FROM builds WHERE id = ?').get(id) as { app_id: number }).app_id
+    expect([appOf(apk), appOf(ipa)]).toEqual([dst, dst])
+    expect(db.prepare('SELECT platform FROM apps WHERE id = ?').get(dst)).toEqual({ platform: 'both' })
+  })
+
+  it('split moves the scratch builds of the ID that leaves and keeps those of the ID that stays', async () => {
+    const r = await createRunner('a')
+    const db = getDb()
+    const app = (await call(port, 'POST', '/api/v1/apps', admin, { name: 'Two', bundle_id_key: 'com.two.ios', platform: 'ios' })).body.id as number
+    db.prepare("INSERT INTO app_bundle_ids (app_id, platform, bundle_id) VALUES (?, 'android', 'com.two.android')").run(app)
+    db.prepare("UPDATE apps SET platform = 'both' WHERE id = ?").run(app)
+    const add = (platform: string, bundle: string, scratch: 0 | 1) => Number(db.prepare(
+      `INSERT INTO builds (app_id, file_path, platform, bundle_id, scratch, runner_id) VALUES (?, '/x', ?, ?, ?, ?)`,
+    ).run(app, platform, bundle, scratch, scratch ? r.id : null).lastInsertRowid)
+    const keptRelease = add('ios', 'com.two.ios', 0)
+    const keptScratch = add('ios', 'com.two.ios', 1)
+    const goneRelease = add('android', 'com.two.android', 0)
+    const goneScratch = add('android', 'com.two.android', 1)
+    // An APK a runner uploaded with the iOS ID (the owner lookup ignores the platform) stays with that ID.
+    const strayScratch = add('android', 'com.two.ios', 1)
+
+    const sp = await call(port, 'POST', `/api/v1/apps/${app}/split`, admin, { platform: 'android', name: 'Two Android' })
+    expect(sp.status).toBe(200)
+    const created = sp.body.appId as number
+    const appOf = (id: number) => (db.prepare('SELECT app_id FROM builds WHERE id = ?').get(id) as { app_id: number }).app_id
+    expect([keptRelease, keptScratch, strayScratch].map(appOf)).toEqual([app, app, app])
+    expect([goneRelease, goneScratch].map(appOf)).toEqual([created, created])
+  })
+
+  it('a scratch build makes no platform: it neither widens an app nor lets one platform be split off', async () => {
+    const r = await createRunner('a')
+    const db = getDb()
+    const app = (await call(port, 'POST', '/api/v1/apps', admin, { name: 'Ios', bundle_id_key: 'com.only.ios', platform: 'ios' })).body.id as number
+    db.prepare(`INSERT INTO builds (app_id, file_path, platform, bundle_id, scratch, runner_id) VALUES (?, '/x', 'android', 'com.only.ios', 1, ?)`).run(app, r.id)
+    const sp = await call(port, 'POST', `/api/v1/apps/${app}/split`, admin, { platform: 'android', name: 'Nope' })
+    expect(sp).toMatchObject({ status: 400, body: { error: 'That app has nothing on android' } })
+  })
+
   it('purging a scratch build keeps its runs, detached, for the buildless week (review P1-F3)', async () => {
     const r = await createRunner('a')
     const buildId = Number(getDb().prepare(`INSERT INTO builds (app_id, file_path, platform, scratch, runner_id) VALUES (?, '/nope', 'ios', 1, ?)`).run(anApp(), r.id).lastInsertRowid)

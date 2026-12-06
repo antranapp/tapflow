@@ -82,8 +82,9 @@ iOS build format: `.app.zip` **or** `.tar.gz`/`.tgz` (EAS `eas build` simulator 
   and `handleBoot` directly, so gating inside them would break the lease. A runner leases only `runner_pool` devices,
   sees only release builds and its own scratch builds (`lib/buildVisibility.ts`, on REST and on every WebSocket path
   that takes a build id). Its scratch builds go only to the app that already owns their bundle ID: an unknown or
-  unreadable ID is refused with 404, so a runner never creates or changes an app. Their runs are detached, not
-  deleted, when the build is purged.
+  unreadable ID is refused with 404, so a runner never creates or changes an app. A merge or split moves them with
+  that ID (`moveScratchWithId`), whatever their platform, and `platformsOf` does not count them. Their runs are
+  detached, not deleted, when the build is purged.
 - JSON messages and binary frames share the same WebSocket connection, branched by the `isBinary` flag.
 - Control message protocol: `input:touch:*`, `input:pinch:*`, `input:button`, `input:key`, `input:type`, `input:rotate`, `input:posture`, `input:keyboard:toggle`, `device:boot`, `device:lease`, `device:shutdown`, `session:start`, `session:leave`, `session:end`, `session:activity`, `clipboard:read`, `clipboard:write`, `network:set`, `watch:start`, `watch:stop`, `agents:list` — the authority is `BrowserToRelay`, not this line.
 - **The message shapes live in [`@tapflowio/protocol`](../protocol/AGENTS.md), not here.** Every message the relay *originates* goes through `sendTo(socket, msg: RelayOutbound)`, so adding one means adding it to that union first — the compiler will not let you do it in the other order. **Inbound frames are parsed into a discriminated union at the door** (`parseInbound`), not cast — see the header of `protocol/src/validate/`. Which frame gets forwarded differs by direction and is checked by `scripts/__tests__/browserInboundRouting.test.mjs`:
