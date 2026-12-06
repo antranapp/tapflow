@@ -774,6 +774,13 @@ export class TapflowClient {
           this.rejectSession(lifecycleSession, reason)
           break
         }
+        case 'runner:refused':
+          // A runner account sent something its role does not allow, or addressed a device it does not hold. The
+          // relay never passed it on, so whatever waits on this session will not be answered.
+          this.settleSessionWaiters(lifecycleSession, () => new Error(
+            `The relay refused ${String(msg['refusedType'])} from this runner account: ${String(msg['message'])}`,
+          ))
+          break
         case 'session:joined': {
           // **`away` only.** A first draft deleted the whole entry, which silently undid `needsReboot` — and
           // `bootDevice` says a boot is the one thing that clears it, because a boot is the one thing that

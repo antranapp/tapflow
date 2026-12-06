@@ -269,3 +269,99 @@ export function requireBuildAuth(
   if (!auth) return null
   return { userId: auth.userId }
 }
+
+// ── runners (2026-12-06) ─────────────────────────────────────────────────────────────────────────────────────────
+//
+// A runner is an automation client an Admin created: it may reserve a device, install and run its app, and nothing
+// else. It is deliberately **not** a user and its token is **not** a PAT — its own prefix, its own table — so no
+// helper above can ever resolve one, and a route that wants to admit a runner has to say so with `requireRunnerAuth`.
+
+export const RUNNER_TOKEN_PREFIX = 'tflw_run_'
+
+/** A live runner token and the runner it belongs to, as the database describes them now. */
+export interface RunnerAuth {
+  runnerId: number
+  tokenId: number
+  label: string
+}
+
+const RUNNER_SELECT = `
+  SELECT t.id AS token_id, r.id AS runner_id, r.label
+  FROM runner_tokens t
+  JOIN runners r ON r.id = t.runner_id
+  WHERE r.disabled_at IS NULL
+    AND (t.expires_at IS NULL OR datetime(t.expires_at) > datetime('now'))`
+
+type RunnerRow = { token_id: number; runner_id: number; label: string }
+const toRunnerAuth = (row: RunnerRow): RunnerAuth => ({ runnerId: row.runner_id, tokenId: row.token_id, label: row.label })
+
+/** Whether the request presents a runner token at all — valid or not. A request that does is judged as a runner
+ *  and never falls back to another credential: presenting one is opting in to its limits. */
+export function presentsRunnerToken(req: http.IncomingMessage): boolean {
+  return (req.headers.authorization ?? '').startsWith(`Bearer ${RUNNER_TOKEN_PREFIX}`)
+}
+
+/** The runner on this request, or null when there is no runner token or it is unknown, expired or disabled. */
+export function verifyRunnerToken(req: http.IncomingMessage): RunnerAuth | null {
+  if (!presentsRunnerToken(req)) return null
+  const row = getDb().prepare(`${RUNNER_SELECT} AND t.token_hash = ?`)
+    .get(hashPat((req.headers.authorization ?? '').slice(7))) as RunnerRow | undefined
+  return row ? toRunnerAuth(row) : null
+}
+
+/** The same lookup by token id, for re-checking the token an open socket was accepted with. */
+export function findRunnerToken(tokenId: number): RunnerAuth | null {
+  const row = getDb().prepare(`${RUNNER_SELECT} AND t.id = ?`).get(tokenId) as RunnerRow | undefined
+  return row ? toRunnerAuth(row) : null
+}
+
+export function touchRunnerToken(tokenId: number): void {
+  getDb().prepare(`UPDATE runner_tokens SET last_used_at = datetime('now') WHERE id = ?`).run(tokenId)
+}
+
+/**
+ * For a route that admits runners: the runner when the request presents a runner token, answering 401 itself when
+ * that token is not valid; `undefined` when the request presents no runner token, so the route goes on to its own
+ * auth for people. Never merged into `requireViewAuth` / `requireBuildAuth`: a runner reaching those would read
+ * every `view` route (review r2 A2-F1).
+ */
+export function runnerOnRequest(req: http.IncomingMessage, res: http.ServerResponse): RunnerAuth | null | undefined {
+  if (!presentsRunnerToken(req)) return undefined
+  const runner = verifyRunnerToken(req)
+  if (!runner) {
+    res.writeHead(401, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ error: 'Unauthorized: this runner token was revoked or has expired, or its runner is disabled' }))
+    return null
+  }
+  touchRunnerToken(runner.tokenId)
+  return runner
+}
+
+/** Who called a route that admits people with `builds:write` **and** runners. Exactly one of the two is set. */
+export type BuildCaller = { userId: number; patId?: number; runner?: undefined } | { runner: RunnerAuth; userId?: undefined; patId?: undefined }
+
+/**
+ * `requireBuildAuth`, or a runner token. For the few routes a runner's loop needs — its uploads, the builds it may
+ * install, its run records — and only those: every other route keeps answering a runner token 401.
+ */
+export function requireBuildOrRunnerAuth(req: http.IncomingMessage, res: http.ServerResponse): BuildCaller | null {
+  const runner = runnerOnRequest(req, res)
+  if (runner === null) return null
+  if (runner !== undefined) return { runner }
+  return requireBuildAuth(req, res)
+}
+
+/** The same for routes people reach with `view`: a runner token, or `requireViewAuth`. */
+export function requireViewOrRunnerAuth(
+  req: http.IncomingMessage, res: http.ServerResponse,
+): { runner?: undefined } | { runner: RunnerAuth } | null {
+  const runner = runnerOnRequest(req, res)
+  if (runner === null) return null
+  if (runner !== undefined) return { runner }
+  return requireViewAuth(req, res) ? {} : null
+}
+
+/** The owner-key principal of a runner. `r` never begins a user id, so the two can never be the same principal. */
+export function runnerPrincipal(runnerId: number): string {
+  return `r${runnerId}`
+}

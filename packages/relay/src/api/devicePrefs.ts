@@ -28,10 +28,13 @@ function deviceRef(body: { agent?: unknown; deviceId?: unknown } | null): Device
  *  the device's own. A row left at every default is deleted rather than kept. */
 export async function handlePutDevicePrefs(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   if (!requireRole(req, res, ['Admin'])) return
-  const body = await readJson<{ agent?: unknown; deviceId?: unknown; hidden?: unknown; displayName?: unknown }>(req)
+  const body = await readJson<{
+    agent?: unknown; deviceId?: unknown; hidden?: unknown; displayName?: unknown; runnerPool?: unknown
+  }>(req)
   const ref = deviceRef(body)
   if (!ref) return json(res, 400, { error: `agent and deviceId are required, at most ${MAX_KEY} characters each` })
   if (body.hidden !== undefined && typeof body.hidden !== 'boolean') return json(res, 400, { error: 'hidden must be a boolean' })
+  if (body.runnerPool !== undefined && typeof body.runnerPool !== 'boolean') return json(res, 400, { error: 'runnerPool must be a boolean' })
   if (body.displayName !== undefined && body.displayName !== null && typeof body.displayName !== 'string') {
     return json(res, 400, { error: 'displayName must be a string or null' })
   }
@@ -41,21 +44,23 @@ export async function handlePutDevicePrefs(req: http.IncomingMessage, res: http.
   }
 
   const db = getDb()
-  const current = db.prepare('SELECT hidden, display_name FROM device_prefs WHERE agent_key = ? AND device_id = ?')
-    .get(ref.agent, ref.deviceId) as { hidden: number; display_name: string | null } | undefined
+  const current = db.prepare('SELECT hidden, display_name, runner_pool FROM device_prefs WHERE agent_key = ? AND device_id = ?')
+    .get(ref.agent, ref.deviceId) as { hidden: number; display_name: string | null; runner_pool: number } | undefined
   const hidden = typeof body.hidden === 'boolean' ? body.hidden : current?.hidden === 1
   const displayName = name === undefined ? (current?.display_name ?? null) : (name || null)
+  const runnerPool = typeof body.runnerPool === 'boolean' ? body.runnerPool : current?.runner_pool === 1
 
-  if (!hidden && displayName === null) {
+  if (!hidden && displayName === null && !runnerPool) {
     db.prepare('DELETE FROM device_prefs WHERE agent_key = ? AND device_id = ?').run(ref.agent, ref.deviceId)
   } else {
     db.prepare(`
-      INSERT INTO device_prefs (agent_key, device_id, hidden, display_name) VALUES (?, ?, ?, ?)
+      INSERT INTO device_prefs (agent_key, device_id, hidden, display_name, runner_pool) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT (agent_key, device_id) DO UPDATE SET
-        hidden = excluded.hidden, display_name = excluded.display_name, updated_at = datetime('now')
-    `).run(ref.agent, ref.deviceId, hidden ? 1 : 0, displayName)
+        hidden = excluded.hidden, display_name = excluded.display_name, runner_pool = excluded.runner_pool,
+        updated_at = datetime('now')
+    `).run(ref.agent, ref.deviceId, hidden ? 1 : 0, displayName, runnerPool ? 1 : 0)
   }
-  json(res, 200, { ok: true, hidden, displayName })
+  json(res, 200, { ok: true, hidden, displayName, runnerPool })
 }
 
 /** `PUT` / `DELETE /api/v1/device-favourites` — anyone who can see the device list, for their own stars only. Both
@@ -85,8 +90,8 @@ export function withDevicePrefs(sessions: SessionInfo[], user: string | undefine
   const db = getDb()
   const key = (agent: string, deviceId: string) => `${agent}\u0000${deviceId}`
   const prefs = new Map(
-    (db.prepare('SELECT agent_key, device_id, hidden, display_name FROM device_prefs').all() as
-      Array<{ agent_key: string; device_id: string; hidden: number; display_name: string | null }>)
+    (db.prepare('SELECT agent_key, device_id, hidden, display_name, runner_pool FROM device_prefs').all() as
+      Array<{ agent_key: string; device_id: string; hidden: number; display_name: string | null; runner_pool: number }>)
       .map((r) => [key(r.agent_key, r.device_id), r]),
   )
   const userId = user !== undefined && /^\d+$/.test(user) ? Number(user) : null
@@ -106,9 +111,17 @@ export function withDevicePrefs(sessions: SessionInfo[], user: string | undefine
           ...d,
           ...(p?.display_name ? { displayName: p.display_name } : {}),
           ...(p?.hidden === 1 ? { hidden: true as const } : {}),
+          ...(p?.runner_pool === 1 ? { runnerPool: true as const } : {}),
           ...(favourites.has(key(agent, d.id)) ? { favourite: true as const } : {}),
         }
       }),
     }
   })
+}
+
+/** Is this device one an Admin lets runners lease? Read per lease, so a change applies to the next one. */
+export function inRunnerPool(agentKey: string | undefined, deviceId: string): boolean {
+  if (agentKey === undefined) return false
+  return getDb().prepare('SELECT 1 FROM device_prefs WHERE agent_key = ? AND device_id = ? AND runner_pool = 1')
+    .get(agentKey, deviceId) !== undefined
 }

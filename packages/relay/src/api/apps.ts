@@ -3,7 +3,7 @@ import { getDb } from '../db.js'
 import { requireRole, requireViewAuth } from '../middleware/auth.js'
 import { json, readJson } from '../router.js'
 import { deleteBuildsWithDependents, type BuildFileDirs } from '../lib/buildDeletion.js'
-import { attachIfFree, holdsUnknown, idOn, ownerOf, platformsOf, recomputePlatform, UNKNOWN_BUNDLE_ID, type Platform } from '../lib/appBundleIds.js'
+import { attachIfFree, holdsUnknown, idOn, moveScratchWithId, ownerOf, platformsOf, recomputePlatform, UNKNOWN_BUNDLE_ID, type Platform } from '../lib/appBundleIds.js'
 
 // Viewer is the one read-only role; QA manages apps like Developer does.
 const APP_MANAGERS = ['Admin', 'Developer', 'QA']
@@ -17,7 +17,7 @@ export function handleListApps(req: http.IncomingMessage, res: http.ServerRespon
       a.id, a.name, a.platform, a.created_at,
       (SELECT bundle_id FROM app_bundle_ids WHERE app_id = a.id AND platform = 'ios')     AS ios_bundle_id,
       (SELECT bundle_id FROM app_bundle_ids WHERE app_id = a.id AND platform = 'android') AS android_bundle_id,
-      (SELECT group_concat(DISTINCT platform) FROM builds WHERE app_id = a.id)            AS build_platforms,
+      (SELECT group_concat(DISTINCT platform) FROM builds WHERE app_id = a.id AND scratch = 0) AS build_platforms,
       b.id         AS latest_build_id,
       b.version_name,
       b.build_number,
@@ -25,7 +25,7 @@ export function handleListApps(req: http.IncomingMessage, res: http.ServerRespon
       b.uploaded_at AS latest_uploaded_at
     FROM apps a
     LEFT JOIN builds_effective b ON b.id = (
-      SELECT id FROM builds WHERE app_id = a.id ORDER BY uploaded_at DESC LIMIT 1
+      SELECT id FROM builds WHERE app_id = a.id AND scratch = 0 ORDER BY uploaded_at DESC LIMIT 1
     )
     ORDER BY a.created_at DESC, a.id DESC
   `).all() as Array<Record<string, unknown> & { ios_bundle_id: string | null; android_bundle_id: string | null; build_platforms: string | null }>
@@ -132,7 +132,8 @@ function cannotLeave(db: Db, source: number, platform: Platform): { status: numb
   // behind with the ID that moves, or builds moving with the ID that stays.
   const retainedId = idOn(db, source, other)
   const carries = (onPlatform: Platform, id: string | null) => id !== null &&
-    db.prepare('SELECT 1 FROM builds WHERE app_id = ? AND platform = ? AND bundle_id = ?').get(source, onPlatform, id) !== undefined
+    // A runner's scratch build is not one of these: it follows its ID, so it never parts from it.
+    db.prepare('SELECT 1 FROM builds WHERE app_id = ? AND platform = ? AND bundle_id = ? AND scratch = 0').get(source, onPlatform, id) !== undefined
   if (carries(other, movingId) || carries(platform, retainedId)) {
     return { status: 409, error: `That app has builds carrying the bundle ID of its other platform, so its ${platform} side cannot be moved on its own` }
   }
@@ -173,10 +174,15 @@ export async function handleMergeApp(
   }
 
   const removed = db.transaction(() => {
+    const movingId = idOn(db, source, platform)
     db.prepare('UPDATE app_bundle_ids SET app_id = ? WHERE app_id = ? AND platform = ?').run(target, source, platform)
-    db.prepare('UPDATE builds SET app_id = ? WHERE app_id = ? AND platform = ?').run(target, source, platform)
+    db.prepare('UPDATE builds SET app_id = ? WHERE app_id = ? AND platform = ? AND scratch = 0').run(target, source, platform)
+    moveScratchWithId(db, source, target, movingId)
     recomputePlatform(db, target)
     if (platformsOf(db, source).length === 0) {
+      // Unreachable while every scratch build follows an ID its app owns (an app with no ID left holds none). Kept as a
+      // guard: a leftover would fail the delete on its foreign key, and under the target it is purged within the day.
+      db.prepare('UPDATE builds SET app_id = ? WHERE app_id = ? AND scratch = 1').run(target, source)
       db.prepare('DELETE FROM apps WHERE id = ?').run(source)
       return true
     }
@@ -213,9 +219,11 @@ export async function handleSplitApp(
   if (platformsOf(db, source).length < 2) return json(res, 400, { error: 'Nothing would stay behind' })
 
   const appId = db.transaction(() => {
+    const movingId = idOn(db, source, platform)
     const created = Number(db.prepare('INSERT INTO apps (name, platform) VALUES (?, ?)').run(name, platform).lastInsertRowid)
     db.prepare('UPDATE app_bundle_ids SET app_id = ? WHERE app_id = ? AND platform = ?').run(created, source, platform)
-    db.prepare('UPDATE builds SET app_id = ? WHERE app_id = ? AND platform = ?').run(created, source, platform)
+    db.prepare('UPDATE builds SET app_id = ? WHERE app_id = ? AND platform = ? AND scratch = 0').run(created, source, platform)
+    moveScratchWithId(db, source, created, movingId)
     recomputePlatform(db, source)
     return created
   })()

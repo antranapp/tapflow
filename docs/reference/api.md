@@ -19,6 +19,8 @@ Only the endpoints below accept a personal access token (PAT), and they accept t
 | `view` | `GET /apps`, `GET` under `/runs`, `GET /sessions/:sessionId/screenshot`, `GET /sessions/:sessionId/ui-tree`, `POST /sessions/:sessionId/reach`, files under `/uploads/` (at the relay root, not under `/api/v1/`), device-session WebSockets opened from a remote machine |
 | `agent` | A remote agent's WebSocket connection, accepted only while the member who issued the token is an Admin |
 
+**Runner tokens.** A runner token (`Authorization: Bearer tflw_run_<token>`) belongs to a [runner](#runners), not to a person, and is not a PAT. It is accepted only by `POST /builds`, `POST /builds/import`, `GET /builds`, `GET /builds/:id`, writing run records (`POST` under `/runs`), `GET /sessions/:sessionId/screenshot`, `GET /sessions/:sessionId/ui-tree`, `POST /sessions/:sessionId/reach` (only for a device the runner leased) and `GET /runner`. Every other endpoint that requires authentication returns `401`.
+
 **Roles.** A call made with a PAT is held to its owner's current role. Viewer is read-only: uploading, updating or scheduling deletion of a build, creating, renaming or deleting an app, every webhook endpoint and writing run records return `403` for a Viewer. Reading builds and posting comments work for a Viewer too. The endpoints that check roles read the role on every request, so a role change applies there without signing in again or issuing a new token.
 
 
@@ -406,7 +408,7 @@ Only `file` is required; every other field is optional.
 
 ### `POST /api/v1/builds/import`
 
-Have the relay download a build from a URL and store it as `POST /api/v1/builds` would. Use it when the build is already in storage the relay can reach, such as a pre-signed S3 or GCS link, and whatever triggers the import cannot upload the file itself. The same roles and token scope as an upload apply: a Viewer gets `403`, and a PAT needs `builds:write`.
+Have the relay download a build from a URL and store it as `POST /api/v1/builds` would. Use it when the build is already in storage the relay can reach, such as a pre-signed S3 or GCS link, and whatever triggers the import cannot upload the file itself. The same roles and token scope as an upload apply: a Viewer gets `403`, a PAT needs `builds:write`, and a [runner token](#runners) stores a scratch build. The relay fetches from the same addresses for a runner as for a person, private LAN included, so treat a runner token as you would a `builds:write` PAT.
 
 ```
 Content-Type: application/json
@@ -768,6 +770,69 @@ Immediately revoke a PAT.
 
 **Response `204`** (no body)
 
+
+## Runners {#runners}
+
+A runner is an account for an AI agent or a CI job. It can lease a device an Admin put in the runner pool, install and launch its app, drive and reset that device, upload scratch builds and record its own runs, and nothing else. Every endpoint below except `GET /runner` is Admin-only. Disabling a runner, rotating its token or deleting it disconnects its open connections at once.
+
+### `GET /api/v1/runners`
+
+List runners. Tokens are never listed.
+
+**Response `200`**
+
+```json
+[
+  { "id": 1, "label": "ci-ios", "createdAt": "2026-12-06 09:00:00", "createdBy": "admin", "disabled": false, "lastUsedAt": null, "tokenExpiresAt": null }
+]
+```
+
+### `POST /api/v1/runners`
+
+Create a runner. The token is returned **only once**.
+
+```
+Body (JSON):
+  label           string  required, at most 100 characters, unique
+  expires_in_days number  optional (omit or send 0 for no expiry)
+```
+
+**Response `201`** `{ "id": 1, "label": "ci-ios", "token": "tflw_run_abc123..." }`. A label already in use returns `409`.
+
+### `POST /api/v1/runners/:id/token`
+
+Revoke every token of the runner and return a new one, once. Takes `expires_in_days` as above.
+
+**Response `200`** `{ "id": 1, "token": "tflw_run_def456..." }`
+
+### `PATCH /api/v1/runners/:id`
+
+```
+Body (JSON):
+  disabled  boolean  optional — a disabled runner's token is refused
+  label     string   optional
+```
+
+**Response `200`** `{ "id": 1, "label": "ci-ios", "disabled": true }`
+
+### `DELETE /api/v1/runners/:id`
+
+Delete the runner and its scratch builds, files included. Its run records stay and are no longer attributed to it.
+
+**Response `200`** `{ "ok": true }`
+
+### `GET /api/v1/runner`
+
+Takes a runner token. Returns the runner it belongs to; `tapflow token set` checks a runner token with it.
+
+**Response `200`** `{ "id": 1, "label": "ci-ios" }`
+
+### What a runner token changes elsewhere
+
+- `POST /builds` and `POST /builds/import` store a **scratch build**: deleted after a day, left out of people's build lists, and never an app's latest build. It goes to the app that owns its bundle ID, whatever `app_id` says, and changes nothing about that app. A build whose bundle ID no app has, or whose ID cannot be read, is refused with `404` and not stored: a runner cannot create apps, so add the app first. Merging or splitting an app moves a scratch build with its bundle ID, whatever the build's platform, and a scratch build never counts as one of an app's platforms. When it is deleted, the runs that used it are kept for 7 days, like a run with no build.
+- `GET /builds` and `GET /builds/:id` return release builds and the runner's own scratch builds. With a person's credential, `GET /builds` leaves scratch builds out; an Admin can list them with `?scratch=1`. A runner's `GET /builds` has `uploader: null` on every build, so it does not learn who on the team uploaded what.
+- A run a runner records has no `created_by`, shows as `runner: <label>`, and only that runner can write to it.
+- A device is in the runner pool when an Admin sets `runnerPool: true` with `PUT /api/v1/device-prefs`. A runner's lease considers only those devices.
 
 ## Profile
 
@@ -1175,15 +1240,16 @@ Body (JSON):
   deviceId     string          required
   hidden       boolean         optional  keeps the current value when left out
   displayName  string | null   optional  keeps the current value when left out. An empty string or null goes back to the device's own name (at most 100 characters)
+  runnerPool   boolean         optional  keeps the current value when left out. Lets runners lease the device (see Runners)
 ```
 
 **Response `200`**
 
 ```json
-{ "ok": true, "hidden": true, "displayName": "Release phone" }
+{ "ok": true, "hidden": true, "displayName": "Release phone", "runnerPool": false }
 ```
 
-When a device ends up neither hidden nor renamed, its stored settings are deleted. The device list doesn't leave hidden devices out; it marks them `hidden: true`, so MCP clients and automated runs can keep using them.
+When a device ends up neither hidden, renamed nor in the runner pool, its stored settings are deleted. The device list doesn't leave hidden devices out; it marks them `hidden: true`, so MCP clients and automated runs can keep using them. A device in the runner pool is marked `runnerPool: true`.
 
 ### `PUT /api/v1/device-favourites`
 

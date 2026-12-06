@@ -25,8 +25,8 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@tapflowio/flow-runner', async (importOriginal) => ({
   // The real tap and token resolution: these tests feed it frames and tokens and check what reaches the relay.
-  ...(({ VideoTap, resolveToken, tokenRefusal, fetchWithToken, fixedToken, isEligible, lookupBuild, parseTagList, retryAdmission, admissionRefusalOf, AdmissionRefusedError, parseServiceTier, refusedFlow, unavailableButton, unavailableButtonMessage, missingSecret, missingSecretMessage }) => ({
-    VideoTap, resolveToken, tokenRefusal, fetchWithToken, fixedToken, isEligible, lookupBuild, parseTagList, retryAdmission, admissionRefusalOf, AdmissionRefusedError, parseServiceTier, refusedFlow, unavailableButton, unavailableButtonMessage, missingSecret, missingSecretMessage,
+  ...(({ VideoTap, resolveToken, tokenRefusal, RUNNER_TOKEN_PATTERN, fetchWithToken, fixedToken, isEligible, lookupBuild, parseTagList, retryAdmission, admissionRefusalOf, AdmissionRefusedError, parseServiceTier, refusedFlow, unavailableButton, unavailableButtonMessage, missingSecret, missingSecretMessage }) => ({
+    VideoTap, resolveToken, tokenRefusal, RUNNER_TOKEN_PATTERN, fetchWithToken, fixedToken, isEligible, lookupBuild, parseTagList, retryAdmission, admissionRefusalOf, AdmissionRefusedError, parseServiceTier, refusedFlow, unavailableButton, unavailableButtonMessage, missingSecret, missingSecretMessage,
   }))(
     await importOriginal<typeof import('@tapflowio/flow-runner')>(),
   ),
@@ -127,6 +127,16 @@ describe('cmdFlowRun exit codes (#543)', () => {
     })
     await run([flowFile('a.yaml')])
     expect(mocks.activity.mock.calls).toEqual([['s1', 'step 2: inputText (7 chars)']])
+  })
+
+  // Runner accounts: a runner's listing is empty until it leases, so a serial run used to report "no devices
+  // registered" and record a failed run. It is told what to do instead, before connecting or recording anything.
+  it('stops a serial run with a runner token before connecting, and points at --parallel', async () => {
+    vi.stubEnv('TAPFLOW_TOKEN', `tflw_run_${'a'.repeat(64)}`)
+    await run([flowFile('a.yaml')])
+    expect(process.exitCode).toBe(2)
+    expect(mocks.connect).not.toHaveBeenCalled()
+    expect(console.error).toHaveBeenCalledWith(expect.stringMatching(/runner token leases its device.*--parallel 1/))
   })
 
   // Flow Capture: a flow types only the secrets the run names, and the run reads them before it touches a device.

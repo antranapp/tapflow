@@ -69,8 +69,9 @@ describe('inbound disposition', () => {
     // 32 by the next count, 36 with the four `watch:*` replies, 37 with `watch:action` (A2), and 38 with
     // `device:boot-waiting` (L2). 40 with the lease pair (S5), which the dashboard never asks for. 42 with the
     // keyboard-set pair (#1135), 44 with the run-reset pair (#1139). 45 adds `app:log`, 46 `app:log:run`. 49 with
-    // MCP Flow Capture's observation (L6a), which only an MCP holder is ever sent.
-    expect(table_entries.size).toBe(49)
+    // MCP Flow Capture's observation (L6a), which only an MCP holder is ever sent. 50 with `runner:refused`, which only
+    // a runner-token socket is sent.
+    expect(table_entries.size).toBe(50)
   })
 
   it('every entry is exactly one of at / ignored', () => {
@@ -170,6 +171,8 @@ describe('inbound disposition', () => {
       'input:done',
       'input:type-done',
       'input:type-error',
+      // Sent only to a runner-token socket; the dashboard never holds one.
+      'runner:refused',
       // `network:state` and `network:error` were here, with a note saying they would become `at:`
       // when the viewer landed. It has, and they did — which is the whole point of writing "no branch
       // yet" down rather than leaving an absent branch to speak for itself.

@@ -5,7 +5,8 @@ import fs from 'fs'
 import path from 'path'
 import { randomUUID } from 'crypto'
 import { getDb, isDbOpen } from '../db.js'
-import { assertCanWrite, requireBuildAuth, requireViewAuth } from '../middleware/auth.js'
+import { assertCanWrite, requireBuildOrRunnerAuth, requireViewAuth, runnerPrincipal } from '../middleware/auth.js'
+import { buildVisibleToRunner } from '../lib/buildVisibility.js'
 import { json, readBodyLimited } from '../router.js'
 import { unlinkSafe, assertDiskRoom, StorageFullError } from '../lib/uploads.js'
 
@@ -81,7 +82,9 @@ export function startedFlowRunCount(): number {
  * REST names its user. Matching the user form only left every such run unconnected and aborted it a minute
  * in. The anonymous form is reachable only from loopback, and only with the client id, which nothing serves.
  */
-export function holderKeys(createdBy: number | null, client: string): string[] {
+export function holderKeys(createdBy: number | null, client: string, runnerId: number | null = null): string[] {
+  // A runner's token is read on every socket, loopback included, so its run has exactly one form.
+  if (runnerId !== null) return [`${runnerPrincipal(runnerId)}:${client}`]
   return createdBy === null ? [`anon:${client}`] : [`${createdBy}:${client}`, `anon:${client}`]
 }
 
@@ -160,6 +163,8 @@ export interface RunRow {
   build_id: number | null
   holder_client: string
   created_by: number | null
+  /** Set when a runner account recorded the run; `created_by` is NULL then. */
+  runner_id: number | null
   pat_id: number | null
   is_ci: number
   ci_provider: string | null
@@ -222,15 +227,18 @@ export function abandonRunsOf(socketKey: string, holders: RunHolders): void {
   const user = socketKey.slice(0, colon)
   const client = socketKey.slice(colon + 1)
   const db = getDb()
+  const cols = 'seq, id, created_by, runner_id, holder_client'
   const runs = (user === 'anon'
-    ? db.prepare(`SELECT seq, id, created_by, holder_client FROM flow_runs WHERE status = 'running' AND holder_client = ?`).all(client)
-    : db.prepare(`SELECT seq, id, created_by, holder_client FROM flow_runs WHERE status = 'running' AND holder_client = ? AND created_by = ?`).all(client, Number(user))
-  ) as { seq: number; id: string; created_by: number | null; holder_client: string }[]
+    ? db.prepare(`SELECT ${cols} FROM flow_runs WHERE status = 'running' AND holder_client = ? AND runner_id IS NULL`).all(client)
+    : user.startsWith('r')
+      ? db.prepare(`SELECT ${cols} FROM flow_runs WHERE status = 'running' AND holder_client = ? AND runner_id = ?`).all(client, Number(user.slice(1)))
+      : db.prepare(`SELECT ${cols} FROM flow_runs WHERE status = 'running' AND holder_client = ? AND created_by = ?`).all(client, Number(user))
+  ) as { seq: number; id: string; created_by: number | null; runner_id: number | null; holder_client: string }[]
   if (runs.length === 0) return
   const open = holders.connectedKeys()
   const stmt = db.prepare(`${ABANDON} AND seq = ?`)
   for (const r of runs) {
-    if (holderKeys(r.created_by, r.holder_client).some((k) => open.has(k))) continue
+    if (holderKeys(r.created_by, r.holder_client, r.runner_id).some((k) => open.has(k))) continue
     stmt.run(r.seq)
     startedFlows.delete(r.id)
   }
@@ -242,14 +250,14 @@ export function abandonRunsOf(socketKey: string, holders: RunHolders): void {
  */
 export function settleOrphanedRuns(holders: RunHolders): void {
   const running = getDb().prepare(`
-    SELECT seq, id, created_by, holder_client FROM flow_runs
+    SELECT seq, id, created_by, runner_id, holder_client FROM flow_runs
      WHERE status = 'running' AND last_activity_at < datetime('now', ?)
-  `).all(`-${ORPHAN_GRACE_SECONDS} seconds`) as { seq: number; id: string; created_by: number | null; holder_client: string }[]
+  `).all(`-${ORPHAN_GRACE_SECONDS} seconds`) as { seq: number; id: string; created_by: number | null; runner_id: number | null; holder_client: string }[]
   if (running.length === 0) return
   const open = holders.connectedKeys()
   const stmt = getDb().prepare(`${ABANDON} AND seq = ?`)
   for (const r of running) {
-    if (holderKeys(r.created_by, r.holder_client).some((k) => open.has(k))) continue
+    if (holderKeys(r.created_by, r.holder_client, r.runner_id).some((k) => open.has(k))) continue
     stmt.run(r.seq)
     startedFlows.delete(r.id)
   }
@@ -270,13 +278,14 @@ export function ownRun(
    *  flow's tail is sent after `finish`, which goes first so a slow video never costs the run its own ending. */
   graceAfterFinishSeconds = 0,
 ): RunRow | null {
-  const auth = requireBuildAuth(req, res)
+  const auth = requireBuildOrRunnerAuth(req, res)
   if (!auth) return null
-  if (!assertCanWrite(res, auth.userId)) return null
+  if (!auth.runner && !assertCanWrite(res, auth.userId)) return null
   const run = findRun(id)
   if (!run) { json(res, 404, { error: 'Run not found' }); return null }
   const samePat = run.pat_id === null || run.pat_id === auth.patId
-  if (run.created_by !== auth.userId || !samePat) {
+  const mine = auth.runner ? run.runner_id === auth.runner.runnerId : run.created_by === auth.userId && samePat
+  if (!mine) {
     json(res, 403, { error: 'Only the run that created this record may write to it' })
     return null
   }
@@ -295,9 +304,9 @@ export function finishedWithin(run: Pick<RunRow, 'finished_at'>, seconds: number
 }
 
 export async function handleCreateRun(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  const auth = requireBuildAuth(req, res)
+  const auth = requireBuildOrRunnerAuth(req, res)
   if (!auth) return
-  if (!assertCanWrite(res, auth.userId)) return
+  if (!auth.runner && !assertCanWrite(res, auth.userId)) return
   const body = await readJsonBody(req, res)
   if (!body) return
 
@@ -318,7 +327,8 @@ export async function handleCreateRun(req: http.IncomingMessage, res: http.Serve
   let buildId: number | null = null
   if (body.buildId !== undefined && body.buildId !== null) {
     buildId = nonNegInt(body.buildId)
-    if (buildId === null || !getDb().prepare('SELECT 1 FROM builds WHERE id = ?').get(buildId)) {
+    if (buildId === null || !getDb().prepare('SELECT 1 FROM builds WHERE id = ?').get(buildId)
+      || (auth.runner && !buildVisibleToRunner(buildId, auth.runner.runnerId))) {
       return json(res, 400, { error: 'buildId does not name a build' })
     }
   }
@@ -329,12 +339,12 @@ export async function handleCreateRun(req: http.IncomingMessage, res: http.Serve
   const deviceReset: DeviceReset | null = typeof body.resetRequested === 'boolean' ? { requested: body.resetRequested } : null
   const id = randomUUID()
   getDb().prepare(`
-    INSERT INTO flow_runs (id, build_id, holder_client, created_by, pat_id, is_ci, ci_provider, ci_branch, ci_commit,
-                           ci_job_url, service_tier_json, device_reset_json, flows_json, flows_total, delete_after)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN datetime('now', ?) END)
+    INSERT INTO flow_runs (id, build_id, holder_client, created_by, runner_id, pat_id, is_ci, ci_provider, ci_branch,
+                           ci_commit, ci_job_url, service_tier_json, device_reset_json, flows_json, flows_total, delete_after)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IS NULL THEN datetime('now', ?) END)
   `).run(
     id, buildId, client,
-    auth.userId, auth.patId ?? null,
+    auth.userId ?? null, auth.runner?.runnerId ?? null, auth.patId ?? null,
     ci ? 1 : 0,
     ci ? str(ci.provider, 50) : null,
     ci ? str(ci.branch, MAX_NAME) : null,
@@ -678,6 +688,12 @@ function buildSummary(buildId: number | null): BuildSummary | null {
   return { id: b.id, appName: b.app_name, versionName: b.version_name, buildNumber: b.build_number, platform: b.platform }
 }
 
+/** A runner's run is shown as `runner: <label>`, the name watchers see on its device. */
+function runnerName(runnerId: number): string | null {
+  const r = getDb().prepare('SELECT label FROM runners WHERE id = ?').get(runnerId) as { label: string } | undefined
+  return r ? `runner: ${r.label}` : null
+}
+
 function creatorName(userId: number | null): string | null {
   if (userId === null) return null
   const u = getDb().prepare('SELECT email, display_name FROM users WHERE id = ?').get(userId) as
@@ -701,7 +717,7 @@ function runSummary(run: RunRow) {
     serviceTier: run.service_tier_json ? JSON.parse(run.service_tier_json) as ServiceTier : null,
     deviceReset: run.device_reset_json ? JSON.parse(run.device_reset_json) as DeviceReset : null,
     build: buildSummary(run.build_id),
-    createdBy: creatorName(run.created_by),
+    createdBy: run.runner_id !== null ? runnerName(run.runner_id) : creatorName(run.created_by),
     flowsTotal: run.flows_total,
     createdAt: run.created_at,
     finishedAt: run.finished_at,
@@ -832,7 +848,7 @@ export function handleGetRun(
 
   // The session to watch is the one the holder holds **now**, never a stored one: session ids outlive runs,
   // so a stored id would open whoever took the device next.
-  const watchSessionIds = run.status === 'running' ? holders.heldSessions(holderKeys(run.created_by, run.holder_client)) : []
+  const watchSessionIds = run.status === 'running' ? holders.heldSessions(holderKeys(run.created_by, run.holder_client, run.runner_id)) : []
   json(res, 200, { ...runSummary(run), flows, watchSessionId: watchSessionIds[0] ?? null, watchSessionIds })
 }
 

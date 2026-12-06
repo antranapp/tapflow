@@ -2,7 +2,7 @@ import readline from 'readline'
 import { password, isCancel } from '@clack/prompts'
 import { config } from '@tapflowio/relay'
 import {
-  CredentialFileError, PAT_PATTERN, credentialsPath, listCredentials, originOf, readCredential, writeCredential,
+  CredentialFileError, PAT_PATTERN, RUNNER_TOKEN_PATTERN, credentialsPath, listCredentials, originOf, readCredential, writeCredential,
 } from '@tapflowio/flow-runner'
 import { isInteractive } from '../lib/interactive.js'
 import { DIM, GREEN, R, RED, YELLOW } from '../lib/print.js'
@@ -63,11 +63,18 @@ type Check =
   | { ok: true }
   | { ok: false; reason: string }
 
+/** A personal access token or a runner token: the two kinds a client stores. */
+function isStorableToken(token: string): boolean {
+  return PAT_PATTERN.test(token) || RUNNER_TOKEN_PATTERN.test(token)
+}
+
 async function checkToken(fetchImpl: typeof fetch, origin: string, token: string): Promise<Check> {
+  // A runner token reads no `view` route, so it is checked where it says which runner it is.
+  const runner = RUNNER_TOKEN_PATTERN.test(token)
   let res: Response
   try {
     // Not following redirects: a cross-origin one drops Authorization, and its 401 would blame the token.
-    res = await fetchImpl(new URL('/api/v1/apps', origin).toString(), {
+    res = await fetchImpl(new URL(runner ? '/api/v1/runner' : '/api/v1/apps', origin).toString(), {
       headers: { Authorization: `Bearer ${token}` },
       redirect: 'manual',
       signal: AbortSignal.timeout(10_000),
@@ -78,7 +85,9 @@ async function checkToken(fetchImpl: typeof fetch, origin: string, token: string
   }
   await res.body?.cancel().catch(() => {})
   if (res.ok) return { ok: true }
-  if (res.status === 401) return { ok: false, reason: `the relay at ${origin} did not accept it (unknown on this relay, revoked or expired)` }
+  if (res.status === 401) {
+    return { ok: false, reason: `the relay at ${origin} did not accept it (unknown on this relay, revoked or expired${runner ? ', its runner disabled, or a relay that predates runner accounts' : ''})` }
+  }
   if (res.status === 403) return { ok: false, reason: 'it lacks the view scope, which screenshots and the UI tree need: create an API-type token' }
   if (res.status >= 300 && res.status < 400) {
     const to = res.headers.get('location')
@@ -112,8 +121,8 @@ export async function cmdTokenSet(opts: { relay?: string }, deps: TokenDeps = de
     return 1
   }
   // Before the network: a pasted cookie or agent id would otherwise come back as "unknown on this relay".
-  if (!PAT_PATTERN.test(token)) {
-    deps.err(`${RED}✗${R} That is not a tapflow personal access token (they start with tflw_pat_). Nothing stored.`)
+  if (!isStorableToken(token)) {
+    deps.err(`${RED}✗${R} That is not a tapflow personal access token or runner token (they start with tflw_pat_ or tflw_run_). Nothing stored.`)
     return 1
   }
   const check = await checkToken(deps.fetch, origin, token)
@@ -130,7 +139,9 @@ export async function cmdTokenSet(opts: { relay?: string }, deps: TokenDeps = de
   }
   deps.out(`${GREEN}✓${R} Stored a token for ${origin} in ${file}.`)
   deps.out(`  The MCP server and \`tapflow flow run\` use it when their relay is ${origin} (the MCP server's TAPFLOW_RELAY_URL; flow run's --relay).`)
-  deps.out(`  ${DIM}Checked for the view scope. Recording runs also needs builds:write, which is not checked here.${R}`)
+  deps.out(RUNNER_TOKEN_PATTERN.test(token)
+    ? `  ${DIM}A runner token: it leases runner-pool devices, uploads scratch builds and records its runs, and nothing else.${R}`
+    : `  ${DIM}Checked for the view scope. Recording runs also needs builds:write, which is not checked here.${R}`)
   if (deps.env['TAPFLOW_TOKEN']) deps.out(`  ${YELLOW}TAPFLOW_TOKEN is set in this shell, and a client that has it uses it instead of this file.${R}`)
   const configured = safeOrigin(deps.configuredRelayUrl)
   if (configured && configured !== origin && !opts.relay) {
@@ -154,8 +165,8 @@ export async function cmdTokenStatus(opts: { relay?: string }, deps: TokenDeps =
     const token = readCredential(file, origin).token
     const mark = origin === current ? ' ← current' : ''
     // A hand-edited value is not sent: the relay's answer would blame the token's validity, not its shape.
-    if (!PAT_PATTERN.test(token)) {
-      deps.out(`  ${RED}✗${R} ${origin}${mark} — the stored value is not a tapflow personal access token`)
+    if (!isStorableToken(token)) {
+      deps.out(`  ${RED}✗${R} ${origin}${mark} — the stored value is not a tapflow personal access token or runner token`)
       continue
     }
     // Each token goes to its own relay only.

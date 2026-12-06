@@ -8,6 +8,7 @@ const logger = createLogger('relay:router')
 function redactSecrets(s: string): string {
   return s
     .replace(/tflw_pat_[A-Za-z0-9_-]+/g, 'tflw_pat_***')
+    .replace(/tflw_run_[A-Za-z0-9_-]+/g, 'tflw_run_***')
     .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[jwt]')
 }
 

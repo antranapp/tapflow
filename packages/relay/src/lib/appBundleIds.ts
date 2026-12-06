@@ -49,12 +49,16 @@ export function promote(db: Db, appId: number, platform: Platform): void {
  * The platforms an app has something on: an ID, or a build. What the merge moves is one of these, and an app left
  * with none is gone. A build with no ID (an iOS bundle that could not be read) still makes a platform, so moving an
  * app's last ID never strands builds under an app about to be deleted.
+ *
+ * A runner's scratch build makes no platform: it is in the app only because the app owns its ID, on whichever
+ * platform, and it moves with that ID (`moveScratchWithId`). Counted, a day-old APK in an iOS app would make the app
+ * look two-platform to merge and split, and keep a merged-away app alive until the purge left it empty.
  */
 export function platformsOf(db: Db, appId: number): Platform[] {
   const rows = db.prepare(`
     SELECT platform FROM app_bundle_ids WHERE app_id = ?
     UNION
-    SELECT platform FROM builds WHERE app_id = ? AND platform IS NOT NULL
+    SELECT platform FROM builds WHERE app_id = ? AND platform IS NOT NULL AND scratch = 0
   `).all(appId, appId) as { platform: Platform }[]
   return rows.map((r) => r.platform).sort()
 }
@@ -64,4 +68,13 @@ export function recomputePlatform(db: Db, appId: number): void {
   const has = platformsOf(db, appId)
   if (has.length === 0) return
   db.prepare('UPDATE apps SET platform = ? WHERE id = ?').run(has.length === 2 ? 'both' : has[0], appId)
+}
+
+/**
+ * Moves `from`'s scratch builds carrying `bundleId` to `to`. A runner's build is routed by its ID alone, so it follows
+ * the ID wherever a merge or split takes it, whatever the build's own platform.
+ */
+export function moveScratchWithId(db: Db, from: number, to: number, bundleId: string | null): void {
+  if (bundleId === null) return
+  db.prepare('UPDATE builds SET app_id = ? WHERE app_id = ? AND scratch = 1 AND bundle_id = ?').run(to, from, bundleId)
 }

@@ -10,7 +10,7 @@ import { SessionManager, isAiClientKind } from './SessionManager.js'
 import type { AgentIdentity, InstalledBuild, Session } from './SessionManager.js'
 import type { AgentResources } from './types.js'
 import type { DeviceDetails, UIElement } from './types.js'
-import type { ReachResult, ReachTarget, RelayedTouchEnd, TouchLanding, TouchObservation } from '@tapflowio/protocol'
+import type { ReachResult, SessionInfo, ReachTarget, RelayedTouchEnd, TouchLanding, TouchObservation } from '@tapflowio/protocol'
 import type { AdmissionRefusal, BootRefusalReason, ChromePayload, LeaseRefusalReason, InputErrorReason, KeyboardState, MacAdmission, RelayOutbound, PosturesPayload, WatchActionKind, WatchRefusal } from '@tapflowio/protocol'
 import { gestureAction, keyForWatchers, pinchAction } from './lib/watchActions.js'
 import { HostBootGate, GATE_DEFAULTS, type BooterClass, type Effect, type GateEvent, type GateTiming } from './admission/HostBootGate.js'
@@ -23,8 +23,11 @@ import { compactLaunchOptions, launchOptionsProblem } from '@tapflowio/protocol/
 import type { ParsedInbound, ParseFailure, ParseResult } from '@tapflowio/protocol/validate'
 import { Router, json, readBodyLimited } from './router.js'
 import { readReachTargets, REACH_BODY_MAX_BYTES, REACH_MS_PER_TARGET } from './lib/reach.js'
-import { requireViewAuth, requireAuth, getAuth, verifyPat, touchPat, findPat, findUser } from './middleware/auth.js'
-import { AGENT_SCOPE, VIEW_SCOPE, WS_ACCESS_CHANGED_REASON, WS_AGENT_OWNER_REASON, WS_SCOPE_REASON, classifyConnection, isAffectedBy, revalidatePrincipal, type AuthChange, type SocketPrincipal } from './lib/connectionAuth.js'
+import {
+  requireViewAuth, requireAuth, getAuth, verifyPat, touchPat, findPat, findUser,
+  presentsRunnerToken, verifyRunnerToken, touchRunnerToken, findRunnerToken, runnerPrincipal, requireViewOrRunnerAuth, type RunnerAuth,
+} from './middleware/auth.js'
+import { AGENT_SCOPE, VIEW_SCOPE, WS_ACCESS_CHANGED_REASON, WS_AGENT_OWNER_REASON, WS_RUNNER_REJECT_REASON, WS_SCOPE_REASON, classifyConnection, isAffectedBy, revalidatePrincipal, type AuthChange, type SocketPrincipal } from './lib/connectionAuth.js'
 import { isTunnelIngress, markTunnelIngress, proxiedWithoutForwardedFor, resolveClientAddress, resolveRequestClient } from './lib/clientAddress.js'
 import { BuildTicketStore } from './lib/buildTickets.js'
 import { resolveBuildFile } from './lib/buildFiles.js'
@@ -127,11 +130,15 @@ import { EMAIL_KEY_SQL } from './lib/email.js'
 import { handleListBuilds, handleGetBuild, handleUpdateBuild, handleUploadBuild, handleImportBuild, handleScheduleBuildDeletion, handleCancelBuildDeletion, purgeExpiredBuilds } from './api/builds.js'
 import type { BuildFileDirs } from './lib/buildDeletion.js'
 import { handleListApps, handleCreateApp, handleUpdateApp, handleDeleteApp, handleMergeApp, handleSplitApp } from './api/apps.js'
-import { handleDeviceFavourite, handlePutDevicePrefs, withDevicePrefs } from './api/devicePrefs.js'
+import { handleDeviceFavourite, handlePutDevicePrefs, inRunnerPool, withDevicePrefs } from './api/devicePrefs.js'
+import { buildVisibleToRunner } from './lib/buildVisibility.js'
 import { handleListWebhooks, handleCreateWebhook, handleUpdateWebhook, handleDeleteWebhook } from './api/webhooks.js'
 import { handleListComments, handleCreateComment, handleDeleteComment } from './api/comments.js'
 import { handleListMembers, handleInvite, handleUpdateMember, handleDeleteMember } from './api/team.js'
 import { handleListTokens, handleCreateToken, handleRevokeToken } from './api/tokens.js'
+import {
+  handleCreateRunner, handleDeleteRunner, handleListRunners, handleRotateRunnerToken, handleUpdateRunner, handleWhoAmIRunner,
+} from './api/runners.js'
 import { handleGetSettings, handleUpdateSettings } from './api/settings.js'
 import { handleUpdateProfile } from './api/profile.js'
 import { handleUploadRecording, handleListRecordings, handleDownloadRecording, purgeExpiredRecordings } from './api/recordings.js'
@@ -243,6 +250,20 @@ function sameBuild(a: InstalledBuild, b: InstalledBuild): boolean {
  * Exported for the test that holds the pairing. Inline in the handler it was unreachable without standing
  * up an authenticated handshake, and a mutation dropping the user id survived the whole suite.
  */
+/**
+ * What a `runner`-role socket may send (2026-12-06): reserve a device, drive it, install and run its app, and let
+ * it go. Not `session:start` (a runner never picks a device; the lease joins it), `device:boot` (the lease boots),
+ * `session:end`, `watch:*`, `capture:observe`, `network:set`, or any handshake.
+ */
+const RUNNER_MESSAGES: ReadonlySet<string> = new Set([
+  'agents:list', 'device:lease', 'session:leave', 'session:activity', 'device:shutdown',
+  'app:install', 'app:launch', 'app:clear-state', 'open-url', 'device:keyboard-set', 'device:run-reset',
+  'input:touch:start', 'input:touch:move', 'input:touch:end', 'input:touch:cancel',
+  'input:pinch:start', 'input:pinch:move', 'input:pinch:end',
+  'input:key', 'input:type', 'input:button', 'input:rotate', 'input:posture', 'input:keyboard:toggle',
+  'clipboard:read', 'clipboard:write',
+])
+
 export function ownerKeyFor(
   userId: number | string | undefined,
   claimed: string | null,
@@ -434,7 +455,10 @@ export class RelayServer {
   /** Unlike `idrRequesters` these hold a timer, which is why the value is not a bare closure — see
    *  `forgetSessionState`. */
   private networkStateRequesters = new Map<string, TrailingRequester>()
-  private wsRoles = new Map<WebSocket, 'agent' | 'browser' | 'stream'>()
+  private wsRoles = new Map<WebSocket, 'agent' | 'browser' | 'stream' | 'runner'>()
+  /** The runner behind a `runner`-role socket, set at the handshake. Its id and label; the token is re-judged
+   *  through `principals` like any other credential. */
+  private readonly runnerOf = new WeakMap<WebSocket, { runnerId: number; label: string }>()
   /** Per-socket throttle state for `logInboundRejection`. A `WeakMap` so a closed socket's entry goes
    *  with the socket — there is no cleanup to forget, unlike the maps keyed by session id nearby. */
   private readonly rejectionLog = new WeakMap<WebSocket, { at: number; suppressed: number }>()
@@ -724,6 +748,14 @@ export class RelayServer {
     this.router.get('/api/v1/tokens', handleListTokens)
     this.router.post('/api/v1/tokens', handleCreateToken)
     this.router.delete('/api/v1/tokens/:id', (req, res, params) => handleRevokeToken(req, res, params, this.onAuthChanged))
+
+    // runner accounts — Admin-managed automation clients (2026-12-06)
+    this.router.get('/api/v1/runners', handleListRunners)
+    this.router.post('/api/v1/runners', handleCreateRunner)
+    this.router.patch('/api/v1/runners/:id', (req, res, params) => handleUpdateRunner(req, res, params, this.onAuthChanged))
+    this.router.delete('/api/v1/runners/:id', (req, res, params) => handleDeleteRunner(req, res, params, this.buildFileDirs(), this.onAuthChanged))
+    this.router.post('/api/v1/runners/:id/token', (req, res, params) => handleRotateRunnerToken(req, res, params, this.onAuthChanged))
+    this.router.get('/api/v1/runner', handleWhoAmIRunner)
 
     // settings
     this.router.get('/api/v1/settings', (req, res) => handleGetSettings(req, res, this.runVideosDir))
@@ -1078,6 +1110,7 @@ export class RelayServer {
         reason = revalidatePrincipal(principal, role, {
           userPasswordVersion: principal.via === 'cookie' ? findUser(principal.userId)?.pwv ?? null : null,
           pat,
+          ...(principal.via === 'runner' ? { runnerTokenLive: findRunnerToken(principal.tokenId) !== null } : {}),
         }, now)
         // A socket that has not introduced itself yet takes what a fresh handshake would give it now.
         if (reason === null && role === undefined && pat) {
@@ -1371,14 +1404,27 @@ export class RelayServer {
     // the relay process down with every session on it. A fault closes this one socket instead (1011),
     // and is never read as "no credentials".
     let decision: ReturnType<typeof classifyConnection>
-    let userId: number | undefined
+    let userId: number | string | undefined
+    let runner: RunnerAuth | null = null
     try {
+      // **A runner token is read on every socket, loopback included** (review A-F1, user decision 2026-12-06).
+      // Anonymous loopback stays allowed, so a runner on the relay's Mac is held to its limits only when it
+      // presents its token — but one that does is never given more for being local. An invalid one is refused
+      // here too: presenting a runner token asks to be judged as that runner, so it never falls back to anonymous.
+      if (presentsRunnerToken(request)) {
+        runner = verifyRunnerToken(request)
+        if (!runner) {
+          this.logConnectionRejection(addr, WS_RUNNER_REJECT_REASON, undefined)
+          refuseUnread(ws, request.socket, WS_RUNNER_REJECT_REASON)
+          return
+        }
+      }
       // Resolved once: `hasCookieAuth`, the owner key and the principal all read this one answer. Two
       // calls were two queries, with a window where they could disagree.
-      const cookie = getAuth(request)
+      const cookie = runner ? null : getAuth(request)
       // DB lookup — only when the connection can't be classified without it (remote, no cookie).
-      const pat = !isLocal && !cookie ? verifyPat(request) : null
-      decision = classifyConnection({
+      const pat = !runner && !isLocal && !cookie ? verifyPat(request) : null
+      decision = runner ? { action: 'accept', role: 'browser' } : classifyConnection({
         isLocal,
         hasCookieAuth: cookie !== null,
         patScopes: pat?.scopes ?? null,
@@ -1391,12 +1437,16 @@ export class RelayServer {
       }
       // Only an accepted token was used; a refused one keeps its "last used".
       if (pat) touchPat(pat.patId)
-      userId = cookie?.userId ?? pat?.userId
+      if (runner) touchRunnerToken(runner.tokenId)
+      userId = runner ? runnerPrincipal(runner.runnerId) : cookie?.userId ?? pat?.userId
       // A loopback cookie is not re-judged later — `principals` below records remote sockets only — so a
       // watch on loopback lasts until the socket closes even if that user is removed. The same is true of
       // everything else such a socket does; watching adds nothing to it.
       this.mayWatch.set(ws, cookie !== null || (!isLocal && pat !== null && pat.scopes.includes(VIEW_SCOPE)))
-      if (!isLocal) {
+      if (runner) {
+        this.principals.set(ws, { via: 'runner', runnerId: runner.runnerId, tokenId: runner.tokenId })
+        this.runnerOf.set(ws, { runnerId: runner.runnerId, label: runner.label })
+      } else if (!isLocal) {
         if (cookie) this.principals.set(ws, { via: 'cookie', userId: cookie.userId, jwtExp: cookie.exp, pwv: cookie.pwv })
         else if (pat) this.principals.set(ws, { via: 'pat', userId: pat.userId, patId: pat.patId })
       }
@@ -1426,7 +1476,8 @@ export class RelayServer {
     // Heartbeat liveness: a fresh socket counts as having just answered, and each pong renews it.
     this.lastPongAt.set(ws, Date.now())
     ws.on('pong', () => this.lastPongAt.set(ws, Date.now()))
-    if (decision.role === 'browser') this.wsRoles.set(ws, 'browser')
+    if (runner) this.wsRoles.set(ws, 'runner')
+    else if (decision.role === 'browser') this.wsRoles.set(ws, 'browser')
     // 'first-message' → role is determined by the first message (agent:register / stream:register)
 
     ws.on('message', (data, isBinary) => {
@@ -1677,6 +1728,8 @@ export class RelayServer {
       return false
     }
 
+    if (this.wsRoles.get(ws) === 'runner') return this.admitRunnerMessage(ws, type, inbound)
+
     // Browser sockets must not spoof agent control messages.
     //
     // This was a hand-copied array of 29 literals with two type assertions holding it against the
@@ -1762,7 +1815,7 @@ export class RelayServer {
       case 'agents:list': {
         this.sendTo(ws, {
           type: 'agents:listed',
-          sessions: withDevicePrefs(
+          sessions: this.runnerOf.has(ws) ? this.runnerListing(ws) : withDevicePrefs(
             this.sessions.list(this.ownerOf(ws), (holder) => this.isAlive(holder), (group) => this.macAdmission(group), this.userOf(ws)),
             this.userOf(ws),
           ),
@@ -3083,15 +3136,20 @@ export class RelayServer {
     let platform = payload.platform
     if (payload.buildId !== undefined) {
       const build = getDb().prepare('SELECT platform FROM builds WHERE id = ?').get(payload.buildId) as { platform: string | null } | undefined
-      if (!build) return refuse('bad-request', `build ${payload.buildId} not found`)
+      if (!build || this.buildHiddenFrom(ws, payload.buildId)) return refuse('bad-request', `build ${payload.buildId} not found`)
       if (build.platform === 'ios' || build.platform === 'android') platform = build.platform
     }
     if (!platform) return refuse('bad-request', 'no platform: name one, or a build this relay has')
 
     const excluded = new Set(payload.exclude ?? [])
     const now = Date.now()
-    const ofPlatform = this.sessions.all().filter((s) => s.devicePlatform === platform && !excluded.has(s.id))
-    if (ofPlatform.length === 0) return refuse('no-device', `no ${platform} device on this relay`)
+    // A runner is offered only the devices an Admin put in the runner pool: its run resets the device it gets.
+    const runner = this.runnerOf.get(ws)
+    const ofPlatform = this.sessions.all().filter((s) => s.devicePlatform === platform && !excluded.has(s.id)
+      && (runner === undefined || inRunnerPool(s.agentId || s.agentName, s.deviceId)))
+    if (ofPlatform.length === 0) {
+      return refuse('no-device', runner ? `no ${platform} device in the runner pool` : `no ${platform} device on this relay`)
+    }
 
     // Boot records nobody answered expire where the cap reads them (`capacityDevices`), which a lease meeting only
     // devices already up would never reach; an expired one would otherwise hide its device from every lease.
@@ -3469,6 +3527,8 @@ export class RelayServer {
   /** What to call a person to their teammates (#1087): their display name, else the part of the email before `@` —
    *  the rule `/auth/me` uses. `local` for a loopback client with no credential, as `holderLabel`. */
   private personName(ws: WebSocket): string {
+    const runner = this.runnerOf.get(ws)
+    if (runner) return `runner: ${runner.label}`
     const id = Number(this.userOf(ws))
     if (!Number.isInteger(id)) return 'local'
     try {
@@ -3483,6 +3543,8 @@ export class RelayServer {
   /** Who to show behind a holder: the signed-in user's email, or `local` for a loopback client with no
    *  credential. A label for people only — nothing reads it back. */
   private holderLabel(ws: WebSocket): string {
+    const runner = this.runnerOf.get(ws)
+    if (runner) return `runner: ${runner.label}`
     const user = this.userOf(ws)
     const id = Number(user)
     if (!Number.isInteger(id)) return 'local'
@@ -3712,6 +3774,60 @@ export class RelayServer {
     return record
   }
 
+  /** What a runner's `agents:list` shows: only the devices it holds. It picks none by name — the lease picks — so the
+   *  rest of the fleet, and who is on it, is not its to read. */
+  private runnerListing(ws: WebSocket): SessionInfo[] {
+    const me = this.userOf(ws)
+    const listed = this.sessions.list(this.ownerOf(ws), (holder) => this.isAlive(holder), (group) => this.macAdmission(group), me)
+    const mine = new Set(this.sessions.all().filter((s) => s.ownerUser === me).map((s) => s.id))
+    return listed
+      .map((info) => ({ ...info, devices: info.devices.filter((d) => mine.has(d.sessionId)) }))
+      .filter((info) => info.devices.length > 0)
+  }
+
+  /** A build another runner uploaded, asked for by a runner socket: answered as not found, like one that is not there. */
+  private buildHiddenFrom(ws: WebSocket, buildId: number): boolean {
+    const runner = this.runnerOf.get(ws)
+    return runner !== undefined && !buildVisibleToRunner(buildId, runner.runnerId)
+  }
+
+  /**
+   * The runner role's gate (2026-12-06): a runner sends only what its loop needs, and only to a device it leased.
+   *
+   * **Answered, never closed** (review r2 A2-F3). The other per-message gates close with 1008, and the MCP server
+   * does not reconnect after a 1008 while its token is unchanged — so one habitual `connect_device` from a model
+   * would cost the runner its socket and the device it holds. `runner:refused` names the message and the socket
+   * stays open; 1008 is kept for a credential that stopped being valid.
+   *
+   * **"Leased" is read as "held by this runner"**, any of its clients: `ownerUser` is the runner's principal, so a
+   * device another runner, a person, or nobody holds is refused. That includes `device:shutdown` on an unheld
+   * device, which the people's gate (`mayShutDown`) lets anyone send.
+   */
+  private admitRunnerMessage(ws: WebSocket, type: string, inbound: ParseResult): boolean {
+    const fields = inbound.ok ? inbound.msg as { sessionId?: unknown; requestId?: unknown } : {}
+    const sessionId = typeof fields.sessionId === 'string' ? fields.sessionId : undefined
+    const requestId = typeof fields.requestId === 'string' ? fields.requestId : undefined
+    const refuse = (message: string): false => {
+      this.sendTo(ws, {
+        type: 'runner:refused', refusedType: type, message,
+        ...(sessionId !== undefined ? { sessionId } : {}), ...(requestId !== undefined ? { requestId } : {}),
+      })
+      return false
+    }
+    if (!RUNNER_MESSAGES.has(type)) {
+      return refuse(type === 'session:start'
+        ? 'A runner cannot pick a device: reserve one with device:lease'
+        : `A runner may not send ${type}`)
+    }
+    // Malformed: the usual door answers it, in the shape its own waiter reads.
+    if (!inbound.ok) return true
+    if (sessionId !== undefined) {
+      const session = this.sessions.get(sessionId)
+      if (session && session.ownerUser !== this.userOf(ws)) return refuse('A runner may act only on a device it leased')
+    }
+    return true
+  }
+
   /**
    * May this socket shut the session's device down?
    *
@@ -3934,7 +4050,7 @@ export class RelayServer {
     const build = getDb()
       .prepare('SELECT file_path, bundle_id FROM builds WHERE id = ?')
       .get(msg.buildId) as { file_path: string; bundle_id: string | null } | undefined
-    if (!build) return fail('Build not found')
+    if (!build || this.buildHiddenFrom(ws, msg.buildId)) return fail('Build not found')
 
     // Answer now rather than letting the caller time out — the same shape as `open-url` above.
     if (session.agentSocket.readyState !== WebSocket.OPEN) return fail('agent offline')
@@ -4138,6 +4254,7 @@ export class RelayServer {
     const build = getDb()
       .prepare('SELECT bundle_id FROM builds WHERE id = ?')
       .get(msg.buildId) as { bundle_id: string | null } | undefined
+    if (this.buildHiddenFrom(ws, msg.buildId)) return fail('Build not found')
     if (!build?.bundle_id) return fail('Bundle ID not available for this build')
 
     if (session.agentSocket.readyState !== WebSocket.OPEN) return fail('agent offline')
@@ -4184,12 +4301,20 @@ export class RelayServer {
     this.tellWatchersAction(sessionId, { kind: 'launch' })
   }
 
+  /** A runner reads only the screen of a device it holds; people keep reading any, as before. Answers 403 otherwise. */
+  private runnerMayRead(caller: { runner?: RunnerAuth }, session: Session, res: http.ServerResponse): boolean {
+    if (!caller.runner || session.ownerUser === runnerPrincipal(caller.runner.runnerId)) return true
+    json(res, 403, { error: 'A runner may read only a device it leased' })
+    return false
+  }
+
   private async handleGetScreenshot(
     req: http.IncomingMessage,
     res: http.ServerResponse,
     params: Record<string, string>,
   ): Promise<void> {
-    if (!requireViewAuth(req, res)) return
+    const caller = requireViewOrRunnerAuth(req, res)
+    if (!caller) return
 
     const { sessionId } = params
     const session = this.sessions.get(sessionId)
@@ -4197,6 +4322,7 @@ export class RelayServer {
       json(res, 404, { error: 'Session not found' })
       return
     }
+    if (!this.runnerMayRead(caller, session, res)) return
     if (session.deviceStatus === 'shutdown') {
       json(res, 409, { error: 'Device is not booted' })
       return
@@ -4245,7 +4371,8 @@ export class RelayServer {
     res: http.ServerResponse,
     params: Record<string, string>,
   ): Promise<void> {
-    if (!requireViewAuth(req, res)) return
+    const caller = requireViewOrRunnerAuth(req, res)
+    if (!caller) return
 
     const { sessionId } = params
     const session = this.sessions.get(sessionId)
@@ -4253,6 +4380,7 @@ export class RelayServer {
       json(res, 404, { error: 'Session not found' })
       return
     }
+    if (!this.runnerMayRead(caller, session, res)) return
     if (session.deviceStatus === 'shutdown') {
       json(res, 409, { error: 'Device is not booted' })
       return
@@ -4422,10 +4550,12 @@ export class RelayServer {
    * knowing the tap is unchecked, rather than failing a flow over an older Mac.
    */
   private async handleReach(req: http.IncomingMessage, res: http.ServerResponse, params: Record<string, string>): Promise<void> {
-    if (!requireViewAuth(req, res)) return
+    const caller = requireViewOrRunnerAuth(req, res)
+    if (!caller) return
     const { sessionId } = params
     const session = this.sessions.get(sessionId)
     if (!session) { json(res, 404, { error: 'Session not found' }); return }
+    if (!this.runnerMayRead(caller, session, res)) return
     if (session.deviceStatus === 'shutdown') { json(res, 409, { error: 'Device is not booted' }); return }
     const buf = await readBodyLimited(req, REACH_BODY_MAX_BYTES)
     if (buf === null) { json(res, 413, { error: 'Body too large' }); return }

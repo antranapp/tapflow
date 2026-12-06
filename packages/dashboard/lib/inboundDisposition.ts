@@ -153,6 +153,7 @@ export const INBOUND_DISPOSITION = {
   'app:log:run': { at: 'DeviceViewer' },
   'watch:started': { at: 'useWatchSession' },
   'watch:refused': { at: 'useWatchSession' },
+  'runner:refused': { ignored: 'Sent only to a runner-token socket; the dashboard never holds one.' },
   'watch:holder-left': { at: 'useWatchSession' },
   'watch:ended': { at: 'useWatchSession' },
   'watch:action': { at: 'useWatchSession' },

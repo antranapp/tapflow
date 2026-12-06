@@ -28,6 +28,7 @@ const permitLoopback = (ip: string) => ip !== '127.0.0.1' && isBlockedAddress(ip
 const DEV_COOKIE = () => `tapflow_token=${signJwt({ userId: 1, email: 'dev@example.com', role: 'Developer' })}`
 const VIEWER_COOKIE = () => `tapflow_token=${signJwt({ userId: 2, email: 'viewer@example.com', role: 'Viewer' })}`
 const VIEW_PAT = 'tflw_pat_import_view_only'
+const RUNNER_TOKEN = `tflw_run_${'a1'.repeat(32)}`
 
 type Reply = { status: number; body: Record<string, unknown> }
 
@@ -69,6 +70,8 @@ beforeAll(() => {
     .run(2, 'viewer@example.com', 'Viewer', 'Viewer', makePasswordHash('password123'))
   db.prepare('INSERT INTO personal_access_tokens (user_id, name, token_hash, scope) VALUES (?, ?, ?, ?)')
     .run(1, 'view', hashPat(VIEW_PAT), 'view')
+  db.prepare("INSERT INTO runners (id, label) VALUES (1, 'ci')").run()
+  db.prepare('INSERT INTO runner_tokens (runner_id, token_hash) VALUES (1, ?)').run(hashPat(RUNNER_TOKEN))
   zipBytes = fs.readFileSync(makeAppZip(fixtureDir, 'ImportedApp', XML_PLIST))
 })
 
@@ -164,6 +167,57 @@ describe('handleImportBuild against a local source', () => {
     expect(imported.body).toMatchObject({ bundle_id: 'com.example.imported', version_name: '3.0.0', build_number: '7', platform: 'ios', version_label: 'task-123', app_id: uploaded.body.app_id })
     const row = getDb().prepare('SELECT bundle_id FROM builds_effective WHERE id = ?').get(imported.body.id) as { bundle_id: string } | undefined
     expect(row?.bundle_id).toBe('com.example.imported')
+  })
+
+  it('a runner\'s import of a bundle ID no app has is refused, leaving no app, no build and no file', async () => {
+    getDb().exec("DELETE FROM builds; DELETE FROM app_bundle_ids WHERE bundle_id = 'com.example.imported'")
+    const apps = () => (getDb().prepare('SELECT COUNT(*) AS n FROM apps').get() as { n: number }).n
+    const before = apps()
+    const r = await importJson(relayPort, { Authorization: `Bearer ${RUNNER_TOKEN}` }, { url: `http://ci.test:${srcPort}/ImportedApp.app.zip` })
+    expect(r.status).toBe(404)
+    expect(String(r.body.error)).toContain('No app has the bundle ID com.example.imported')
+    expect(buildCount()).toBe(0)
+    expect(apps()).toBe(before)
+    expect(storedFiles()).toEqual([])
+  })
+
+  it('a runner\'s import is a scratch build of its own, and changes no app whatever app_id says', async () => {
+    getDb().exec("DELETE FROM builds; DELETE FROM app_bundle_ids WHERE bundle_id = 'com.example.imported'")
+    const owner = Number(getDb().prepare("INSERT INTO apps (name, platform) VALUES ('Owner', 'ios')").run().lastInsertRowid)
+    getDb().prepare("INSERT INTO app_bundle_ids (app_id, platform, bundle_id) VALUES (?, 'ios', 'com.example.imported')").run(owner)
+    const mine = Number(getDb().prepare("INSERT INTO apps (name, platform) VALUES ('Mine', 'android')").run().lastInsertRowid)
+    const r = await importJson(relayPort, { Authorization: `Bearer ${RUNNER_TOKEN}` }, {
+      url: `http://ci.test:${srcPort}/ImportedApp.app.zip`, app_id: mine,
+    })
+    expect(r.status).toBe(201)
+    expect(r.body.app_id).toBe(owner)
+    const row = getDb().prepare(`SELECT scratch, runner_id, uploader_id, delete_after IS NOT NULL AS expires FROM builds WHERE id = ?`).get(r.body.id)
+    expect(row).toEqual({ scratch: 1, runner_id: 1, uploader_id: null, expires: 1 })
+    expect(getDb().prepare('SELECT platform FROM apps WHERE id = ?').get(mine)).toEqual({ platform: 'android' })
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM app_bundle_ids WHERE app_id = ?').get(mine)).toEqual({ n: 0 })
+  })
+
+  it('a runner disabled while its import downloads gets 401, no build and no file', async () => {
+    let release!: () => void
+    const held = new Promise<void>((r) => { release = r })
+    srcHandler = (_q, res) => {
+      res.writeHead(200, { 'Content-Length': zipBytes.length })
+      const half = zipBytes.length >> 1
+      res.write(zipBytes.subarray(0, half))
+      void held.then(() => res.end(zipBytes.subarray(half)))
+    }
+    const before = buildCount()
+    const pending = importJson(relayPort, { Authorization: `Bearer ${RUNNER_TOKEN}` }, { url: `http://ci.test:${srcPort}/ImportedApp.app.zip` })
+    await new Promise((r) => setTimeout(r, 100))
+    getDb().prepare("UPDATE runners SET disabled_at = datetime('now') WHERE id = 1").run()
+    release()
+    try {
+      expect((await pending).status).toBe(401)
+      expect(buildCount()).toBe(before)
+      expect(storedFiles()).toEqual([])
+    } finally {
+      getDb().prepare('UPDATE runners SET disabled_at = NULL WHERE id = 1').run()
+    }
   })
 
   it('a refused archive leaves no file and no row', async () => {

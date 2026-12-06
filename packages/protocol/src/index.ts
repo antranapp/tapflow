@@ -176,6 +176,8 @@ export interface DeviceSummary extends DeviceReport {
   hidden?: true
   /** The asker starred the device. Per person. */
   favourite?: true
+  /** An Admin lets runner accounts lease this device. Only these are offered to a runner's `device:lease`. */
+  runnerPool?: true
 }
 
 export interface DeviceWaiting {
@@ -1610,6 +1612,22 @@ export type SessionStartFailure =
  * shadows the global, so the exception exists for the literal rather than the role — renaming to
  * `SessionStartError` needs an exception entry just the same, and removing it needs a new wire literal.
  */
+/**
+ * A message a runner-role socket may not send, answered rather than closed (2026-12-06).
+ *
+ * A runner account may reserve a runner-pool device, drive it, install and run its app, and nothing else; anything
+ * outside that, or addressed to a device it does not hold, is refused with this. **The socket stays open**: a 1008
+ * would cost the runner every device it holds over one habitual call a model made. `refusedType` names what was
+ * refused; `sessionId` and `requestId` are echoed when the refused frame carried them.
+ */
+export interface RunnerRefused {
+  type: 'runner:refused'
+  refusedType: string
+  sessionId?: string
+  requestId?: string
+  message: string
+}
+
 export interface GenericError extends SessionScoped {
   type: 'error'
   message: string
@@ -1791,6 +1809,7 @@ export type RelayToBrowser =
   | SessionAgentAway
   | SessionRebound
   | GenericError
+  | RunnerRefused
   | WatchStarted
   | WatchRefused
   | WatchHolderLeft
