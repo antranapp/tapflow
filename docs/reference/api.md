@@ -431,7 +431,7 @@ The file goes through the upload's own checks, including its file types and size
 
 The relay reaches the same addresses as a [webhook](/operate/webhooks#security): addresses on your LAN and the internet, but not loopback, link-local or a cloud metadata address. It follows up to 5 redirects and checks each one the same way, and does not follow an `https` URL to an `http` one.
 
-The request stays open until the download ends. A source that sends nothing for 60 seconds, before or during the file, or takes longer than `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS` (600 by default), is stopped. If something between the caller and the relay closes long requests sooner, download the file and send it to `POST /api/v1/builds` instead.
+The request stays open until the download ends. The relay stops the download if the source sends nothing for 60 seconds, whether or not the file has started, or if the download takes longer than `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS` (600 by default). If something between the caller and the relay closes long requests sooner, download the file and send it to `POST /api/v1/builds` instead.
 
 | Status | When |
 |--------|------|
