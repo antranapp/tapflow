@@ -180,8 +180,8 @@ export async function handleMergeApp(
     moveScratchWithId(db, source, target, movingId)
     recomputePlatform(db, target)
     if (platformsOf(db, source).length === 0) {
-      // An app with no ID left holds no scratch build either, since each follows an ID it owns; a leftover would
-      // otherwise fail the delete on its foreign key, so it goes to the target too.
+      // Unreachable while every scratch build follows an ID its app owns (an app with no ID left holds none). Kept as a
+      // guard: a leftover would fail the delete on its foreign key, and under the target it is purged within the day.
       db.prepare('UPDATE builds SET app_id = ? WHERE app_id = ? AND scratch = 1').run(target, source)
       db.prepare('DELETE FROM apps WHERE id = ?').run(source)
       return true
