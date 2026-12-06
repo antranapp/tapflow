@@ -71,6 +71,8 @@ For Android, send `MyApp.apk` in `file`. The response is the new build as JSON, 
 
 Pass text fields with `--form-string` rather than `-F`: `-F` reads a value that starts with `@` or `<` as a file, and a branch name or commit message can start with either. The full list of fields, including `app_id`, is in the [REST API reference](/reference/api#builds). Upload errors are in [Builds & uploads](/troubleshooting/builds).
 
+If CI already keeps the build in storage the relay can reach, such as a pre-signed S3 link, the relay can fetch it instead: send the link to [`POST /api/v1/builds/import`](/reference/api#post-api-v1-builds-import). This helps when whatever asks for the build, such as a runner on another network, can reach the relay but not upload the file.
+
 ## 3. Add commit details as a comment (optional) {#_3-post-build-metadata-optional}
 
 To tell reviewers what changed, post the branch, commit and message as a comment on the build, with the `BUILD_ID` from step 2:

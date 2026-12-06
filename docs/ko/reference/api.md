@@ -404,6 +404,42 @@ Authorization: Bearer tflw_pat_<token>  (또는 세션 쿠키)
 `version_name`과 `build_number`는 지금 쓰이는 값입니다. 덮어쓴 값이 있으면 그 값입니다. `binary`는 빌드 파일에서 읽은 값입니다. 두 값이 다르면 그 값을 사람이 바꾼 빌드입니다. 빌드 목록과 단건 조회 응답도 같습니다.
 
 
+### `POST /api/v1/builds/import`
+
+릴레이가 URL에서 빌드를 내려받아 `POST /api/v1/builds`와 똑같이 저장합니다. 빌드가 이미 릴레이가 닿는 저장소(미리 서명된 S3·GCS 링크 등)에 있고, 가져오기를 요청하는 쪽이 파일을 직접 올릴 수 없을 때 씁니다. 역할과 토큰 범위는 업로드와 같습니다. Viewer는 `403`을 받고, PAT에는 `builds:write`가 필요합니다.
+
+```
+Content-Type: application/json
+Authorization: Bearer tflw_pat_<token>  (또는 세션 쿠키)
+```
+
+```json
+{
+  "url": "https://bucket.s3.amazonaws.com/builds/MyApp.app.zip?X-Amz-Signature=...",
+  "label": "task-123"
+}
+```
+
+| 필드 | 필수 | 설명 |
+|------|------|------|
+| `url` | 필수 | 릴레이가 빌드 파일을 내려받을 `http` 또는 `https` 주소입니다. 빌드 파일 자체를 가리켜야 하며, GitHub Actions 아티팩트처럼 빌드를 담은 압축 파일을 가리키면 안 됩니다. |
+| `filename` | 선택 | 빌드 형식을 판단할 파일 이름입니다(예: `MyApp.app.zip`). 없으면 소스의 `Content-Disposition` 헤더에 있는 파일 이름을, 그것도 없으면 URL 경로의 마지막 부분을 씁니다. URL이 파일 이름으로 끝나지 않으면 넣으세요. |
+| `authorization` | 선택 | 토큰이 필요한 저장소를 위해 소스에 `Authorization` 헤더로 보냅니다. URL과 같은 오리진으로 가는 요청에만 붙고, 다른 호스트로 리다이렉트되면 붙지 않습니다. 릴레이는 이 값을 저장하거나 로그에 남기지 않습니다. |
+| `label`, `status`, `version_name`, `build_number`, `app_id` | 선택 | [`POST /api/v1/builds`](#post-api-v1-builds)와 같습니다. |
+
+파일에는 업로드와 같은 규칙이 적용됩니다. 형식, 크기 상한(`TAPFLOW_MAX_BUILD_BYTES`), 검사가 모두 같고, 응답도 새 빌드를 담은 같은 `201`입니다.
+
+릴레이가 접속하는 주소는 [웹훅](/ko/operate/webhooks#security)과 같습니다. LAN과 인터넷 주소에는 접속하지만 루프백, 링크 로컬, 클라우드 메타데이터 주소에는 접속하지 않습니다. 리다이렉트는 5번까지 따라가며 매번 같은 방식으로 검사합니다.
+
+요청은 다운로드가 끝날 때까지 열려 있습니다. 60초 동안 아무것도 받지 못하거나 `TAPFLOW_BUILD_IMPORT_TIMEOUT_SECONDS`(기본 600)보다 오래 걸리면 다운로드를 멈춥니다. 호출하는 쪽과 릴레이 사이에서 긴 요청을 그보다 먼저 끊는다면, 파일을 직접 내려받아 `POST /api/v1/builds`로 보내세요.
+
+| 상태 | 언제 |
+|------|------|
+| `400` | `url`이 없거나 `http`/`https` 주소가 아닐 때, 릴레이가 접속하지 않는 주소일 때, 리다이렉트가 5번을 넘을 때, 업로드라면 거부될 파일일 때. |
+| `413` | 파일이 크기 상한을 넘을 때. |
+| `502` | 소스가 오류 상태로 답했거나, 접속할 수 없거나, 멈췄거나, 너무 오래 걸릴 때. 메시지에는 호스트와 상태만 나오고 URL의 쿼리나 `authorization` 값은 나오지 않습니다. |
+| `507` | 릴레이의 디스크가 가득 찼을 때. |
+
 ### `GET /api/v1/builds`
 
 빌드 목록을 페이지네이션으로 반환합니다.
