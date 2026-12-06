@@ -353,12 +353,9 @@ function hasSimulatorSlice(filePath: string, appDir: string): boolean | null {
 
 // ── app 자동 생성 / 조회 ──────────────────────────────────────────────────
 
-export function upsertApp(name: string, bundleId: string, platform: Platform, scratch = false): number {
+export function upsertApp(name: string, bundleId: string, platform: Platform): number {
   const db = getDb()
   const owner = ownerOf(db, bundleId)
-  // A runner's scratch build lands in the app that owns its ID and changes nothing about it: the build is gone in a
-  // day, and an ID or a platform it added would not be.
-  if (owner !== null && scratch) return owner
   if (owner !== null) {
     // The same ID on another platform joins the app, as it always has. An app that already has a different ID here
     // keeps it; the build still lands in the app that owns this one.
@@ -729,9 +726,12 @@ export async function ingestBuildFile(
     // Routing can add an ID and widen the app's platform before the build row goes in; one transaction, so a failed
     // insert leaves no ID behind on an app that never got the build.
     const outcome = db.transaction(() => {
-      // A scratch build is routed by its ID alone: `app_id` would let a runner add an ID to a person's app.
+      // A runner's build goes to the app that already owns its bundle ID, and changes nothing about that app: the
+      // build is gone in a day, and an ID, a platform or a whole app it added would not be. `app_id` is not read, so
+      // a runner cannot add an ID to a person's app; an ID no app owns, or one that could not be read, is refused.
+      const owner = bundleId === null ? null : ownerOf(db, bundleId)
       const route = runnerId !== null
-        ? { kind: 'ok' as const, appId: upsertApp(appName, bundleId ?? UNKNOWN_BUNDLE_ID, platform, true) }
+        ? (owner === null ? { kind: 'unknown-bundle' as const } : { kind: 'ok' as const, appId: owner })
         : routeUploadToApp(db, {
         appId: fields.app_id ? Number(fields.app_id) : null,
         bundleId, appName, platform,
@@ -751,6 +751,14 @@ export async function ingestBuildFile(
     if (outcome.kind === 'app-not-found') {
       unlinkSafe(savedPath, 'app not found')
       return reply(404, { error: 'App not found' })
+    }
+    if (outcome.kind === 'unknown-bundle') {
+      unlinkSafe(savedPath, 'rejected runner upload')
+      return reply(404, {
+        error: bundleId === null
+          ? 'The bundle ID could not be read from this build, so it belongs to no app. A runner can upload builds only of an app the team already has.'
+          : `No app has the bundle ID ${bundleId}. A runner can upload builds only of an app the team already has: add the app in App Center, or upload a build of it with a person's credential, first.`,
+      })
     }
     if (outcome.kind === 'reject-null-bundle') {
       unlinkSafe(savedPath, 'rejected upload')

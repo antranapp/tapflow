@@ -198,6 +198,7 @@ describe('runner accounts', () => {
   it('a runner\'s upload is a scratch build: a day, its own, out of people\'s lists', async () => {
     const a = await createRunner('a')
     const b = await createRunner('b')
+    expect((await call(port, 'POST', '/api/v1/apps', admin, { name: 'Scratch', bundle_id_key: 'com.example.scratch', platform: 'ios' })).status).toBe(201)
     const tar = fs.readFileSync(makeAppTarGz(tmpDir, 'ScratchApp', PLIST))
     const up = await call(port, 'POST', '/api/v1/builds', { bearer: a.token }, multipart(tar))
     expect(up.status).toBe(201)
@@ -213,7 +214,7 @@ describe('runner accounts', () => {
     expect((await call(port, 'GET', '/api/v1/builds', admin)).body.items).toEqual([])
     expect((await call(port, 'GET', '/api/v1/builds?scratch=1', admin)).body.items!.map((i) => i.id)).toEqual([id])
     expect((await call(port, 'GET', '/api/v1/builds?scratch=1', { cookie: cookie('QA') })).body.items).toEqual([])
-    // The app its ID made is a person's to see; the scratch build is not its latest.
+    // The scratch build is not its app's latest.
     const apps = (await call(port, 'GET', '/api/v1/apps', admin)).body.items as Array<Record<string, unknown>>
     expect(apps.map((x) => [x.bundle_id_key, x.latest_build_id ?? null])).toEqual([['com.example.scratch', null]])
     // And a runner's list names nobody: a runner is not a teammate.
@@ -235,6 +236,19 @@ describe('runner accounts', () => {
       ['Mine', 'ios', { ios: 'com.person.app', android: null }],
       ['Owner', 'android', { ios: null, android: 'com.example.scratch' }],
     ])
+  })
+
+  it('a runner\'s upload of a bundle ID no app has is refused, leaving no app, no build and no file', async () => {
+    const r = await createRunner('a')
+    const tar = fs.readFileSync(makeAppTarGz(tmpDir, 'ScratchApp', PLIST))
+    const up = await call(port, 'POST', '/api/v1/builds', { bearer: r.token }, multipart(tar, { app_id: String(anApp()) }))
+    expect(up.status).toBe(404)
+    expect(String(up.body.error)).toContain('No app has the bundle ID com.example.scratch')
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM builds').get()).toEqual({ n: 0 })
+    expect(getDb().prepare("SELECT COUNT(*) AS n FROM app_bundle_ids WHERE bundle_id = 'com.example.scratch'").get()).toEqual({ n: 0 })
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM apps').get()).toEqual({ n: 1 })
+    const dir = path.join(uploadsDir, 'builds')
+    expect(fs.existsSync(dir) ? fs.readdirSync(dir) : []).toEqual([])
   })
 
   it('purging a scratch build keeps its runs, detached, for the buildless week (review P1-F3)', async () => {

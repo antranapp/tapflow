@@ -829,7 +829,7 @@ Takes a runner token. Returns the runner it belongs to; `tapflow token set` chec
 
 ### What a runner token changes elsewhere
 
-- `POST /builds` and `POST /builds/import` store a **scratch build**: deleted after a day, left out of people's build lists, and never an app's latest build. It goes to the app that owns its bundle ID, whatever `app_id` says, and changes nothing about that app. When no app owns the ID, a new app is created, and it appears in App Center with no builds. When it is deleted, the runs that used it are kept for 7 days, like a run with no build.
+- `POST /builds` and `POST /builds/import` store a **scratch build**: deleted after a day, left out of people's build lists, and never an app's latest build. It goes to the app that owns its bundle ID, whatever `app_id` says, and changes nothing about that app. A build whose bundle ID no app has, or whose ID cannot be read, is refused with `404` and not stored: a runner cannot create apps, so add the app first. When it is deleted, the runs that used it are kept for 7 days, like a run with no build.
 - `GET /builds` and `GET /builds/:id` return release builds and the runner's own scratch builds. With a person's credential, `GET /builds` leaves scratch builds out; an Admin can list them with `?scratch=1`. A runner's `GET /builds` has `uploader: null` on every build, so it does not learn who on the team uploaded what.
 - A run a runner records has no `created_by`, shows as `runner: <label>`, and only that runner can write to it.
 - A device is in the runner pool when an Admin sets `runnerPool: true` with `PUT /api/v1/device-prefs`. A runner's lease considers only those devices.

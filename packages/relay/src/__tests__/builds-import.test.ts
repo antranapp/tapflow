@@ -169,13 +169,28 @@ describe('handleImportBuild against a local source', () => {
     expect(row?.bundle_id).toBe('com.example.imported')
   })
 
+  it('a runner\'s import of a bundle ID no app has is refused, leaving no app, no build and no file', async () => {
+    getDb().exec("DELETE FROM builds; DELETE FROM app_bundle_ids WHERE bundle_id = 'com.example.imported'")
+    const apps = () => (getDb().prepare('SELECT COUNT(*) AS n FROM apps').get() as { n: number }).n
+    const before = apps()
+    const r = await importJson(relayPort, { Authorization: `Bearer ${RUNNER_TOKEN}` }, { url: `http://ci.test:${srcPort}/ImportedApp.app.zip` })
+    expect(r.status).toBe(404)
+    expect(String(r.body.error)).toContain('No app has the bundle ID com.example.imported')
+    expect(buildCount()).toBe(0)
+    expect(apps()).toBe(before)
+    expect(storedFiles()).toEqual([])
+  })
+
   it('a runner\'s import is a scratch build of its own, and changes no app whatever app_id says', async () => {
+    getDb().exec("DELETE FROM builds; DELETE FROM app_bundle_ids WHERE bundle_id = 'com.example.imported'")
+    const owner = Number(getDb().prepare("INSERT INTO apps (name, platform) VALUES ('Owner', 'ios')").run().lastInsertRowid)
+    getDb().prepare("INSERT INTO app_bundle_ids (app_id, platform, bundle_id) VALUES (?, 'ios', 'com.example.imported')").run(owner)
     const mine = Number(getDb().prepare("INSERT INTO apps (name, platform) VALUES ('Mine', 'android')").run().lastInsertRowid)
     const r = await importJson(relayPort, { Authorization: `Bearer ${RUNNER_TOKEN}` }, {
       url: `http://ci.test:${srcPort}/ImportedApp.app.zip`, app_id: mine,
     })
     expect(r.status).toBe(201)
-    expect(r.body.app_id).not.toBe(mine)
+    expect(r.body.app_id).toBe(owner)
     const row = getDb().prepare(`SELECT scratch, runner_id, uploader_id, delete_after IS NOT NULL AS expires FROM builds WHERE id = ?`).get(r.body.id)
     expect(row).toEqual({ scratch: 1, runner_id: 1, uploader_id: null, expires: 1 })
     expect(getDb().prepare('SELECT platform FROM apps WHERE id = ?').get(mine)).toEqual({ platform: 'android' })
