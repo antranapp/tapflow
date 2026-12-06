@@ -70,6 +70,15 @@ export default defineConfig(({ command }) => ({
     proxy: {
       '/api': 'http://localhost:4000',
       '/uploads': 'http://localhost:4000',
+      // Use the dashboard origin for browser sockets so they carry the same sign-in cookie as /api.
+      '/ws': {
+        target: 'ws://localhost:4000', ws: true,
+        bypass(req) {
+          // The relay trusts local sockets. LAN clients must connect to it directly.
+          const address = req.socket.remoteAddress?.replace(/^::ffff:/, '')
+          if (address !== '::1' && !address?.startsWith('127.')) return false
+        },
+      },
     },
   },
 }))

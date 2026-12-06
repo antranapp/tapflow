@@ -85,7 +85,7 @@ Vite `:3001` is the DEV build, so the panel and overrides are on. glass→glass 
 
 ### cross-machine LAN (remote viewer)
 
-To measure decode on a real remote machine over a real network hop, the viewer must hit the **Vite dev server (`:3001`)** — the built `:4000` has neither the panel nor the `?decoder=` override. The dashboard's WS target is `VITE_RELAY_URL` (hardcoded to `ws://localhost:4000` in `packages/dashboard/.env.development`), so a remote browser would resolve that to its *own* localhost. Override it with the host's LAN IP:
+To measure decode on a real remote machine, open the **Vite dev server (`:3001`)**. The built dashboard on `:4000` has neither the panel nor the `?decoder=` override. Vite proxies WebSockets for loopback clients so their sign-in cookie follows the connection. For a LAN viewer, set `VITE_RELAY_URL` to the host's LAN address so the browser connects directly to the relay.
 
 ```bash
 # on the host (relay + agent + simulator):
