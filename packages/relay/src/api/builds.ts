@@ -619,6 +619,123 @@ export async function validateTarGz(tarPath: string): Promise<string | null> {
   })
 }
 
+/** What `ingestBuildFile` reads from the caller's fields; the upload's form fields and the import's JSON alike. */
+export interface IngestFields { label?: string; status?: string; version_name?: string; build_number?: string; app_id?: string }
+
+/**
+ * Everything a build file goes through once it is on disk: the upload and the URL import both end here, so they
+ * cannot accept different files or store them differently. Owns `savedPath`: removed on every outcome but 201.
+ */
+export async function ingestBuildFile(
+  savedPath: string,
+  originalName: string,
+  fields: IngestFields,
+  userId: number,
+): Promise<{ status: number; body: unknown }> {
+  const reply = (status: number, body: unknown) => ({ status, body })
+  // Before any archive work, so a refused request does not pay for validating it.
+  const label = clampLabel(fields.label)
+  const versionInput = cleanBuildText(fields.version_name)
+  const buildInput = cleanBuildText(fields.build_number)
+  if (versionInput === false || buildInput === false) {
+    unlinkSafe(savedPath, 'rejected upload')
+    return reply(400, { error: `version_name and build_number are at most ${MAX_BUILD_TEXT} characters` })
+  }
+
+  const kind = buildFileKind(originalName)
+  const isIos = kind === 'ios-zip' || kind === 'ios-tar'
+  // What the file is, not the caller's `platform` field: it decides which of the app's IDs the build's becomes.
+  const platform: Platform = isIos ? 'ios' : 'android'
+  const status = fields.status !== undefined && ['Backlog', 'In Progress', 'Done', 'Rejected'].includes(fields.status)
+    ? fields.status : null
+
+  let bundleId: string | null = null
+  let versionName: string | null = null
+  let buildNumber: string | null = null
+  let resolvedAppName: string | null = null
+  let aaptFound = true // only updated in the android branch — ios doesn't use aapt
+
+  if (isIos) {
+    // .tar.gz 는 설치 전에 traversal/symlink/bomb/손상을 걸러낸다 (R7).
+    if (kind === 'ios-tar') {
+      const tarError = await validateTarGz(savedPath)
+      if (tarError) {
+        unlinkSafe(savedPath, 'rejected upload')
+        return reply(400, { error: tarError })
+      }
+    }
+
+    const info = extractAppInfo(savedPath)
+    if (info === null) {
+      fs.unlinkSync(savedPath)
+      return reply(400, { error: 'No .app directory found in the archive. Upload a .app.zip or .tar.gz that contains a .app directory.' })
+    }
+
+    // lipo 슬라이스 검증 (macOS only; Linux에서는 null → skip)
+    const appDir = findAppDir(savedPath)
+    if (appDir) {
+      const sliceOk = hasSimulatorSlice(savedPath, appDir)
+      if (sliceOk === false) {
+        fs.unlinkSync(savedPath)
+        return reply(400, { error: 'This build contains device-only slices. Build for iphonesimulator to include a simulator slice.' })
+      }
+    }
+
+    bundleId     = info.bundleId
+    versionName  = info.versionName
+    buildNumber  = info.buildNumber
+    resolvedAppName = info.appName
+  } else {
+    const info = extractApkInfo(savedPath)
+    bundleId        = info.bundleId
+    versionName     = info.versionName
+    buildNumber     = info.buildNumber
+    resolvedAppName = info.appName
+    aaptFound       = info.aaptFound
+  }
+
+  // Not the label: it is a note on the build, and naming an app after "staging" is how the two used to mix (#1084).
+  const appName = resolvedAppName ?? stripArchiveExt(originalName)
+
+  const db = getDb()
+  const filePath = savedPath
+  // Routing can add an ID and widen the app's platform before the build row goes in; one transaction, so a failed
+  // insert leaves no ID behind on an app that never got the build.
+  const outcome = db.transaction(() => {
+    const route = routeUploadToApp(db, {
+      appId: fields.app_id ? Number(fields.app_id) : null,
+      bundleId, appName, platform,
+      isAndroidArtifact: !isIos, // from the uploaded file kind, not the caller-supplied platform field
+    })
+    if (route.kind !== 'ok') return route
+    const result = db.prepare(`
+      INSERT INTO builds (app_id, version_name, build_number, version_name_override, build_number_override,
+                          bundle_id, status_label, file_path, label, version_label, uploader_id, platform)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(route.appId, versionName, buildNumber, overrideOf(versionInput, versionName), overrideOf(buildInput, buildNumber),
+      bundleId, status, filePath, label, label, userId, platform)
+    return { kind: 'inserted' as const, buildId: result.lastInsertRowid }
+  })()
+  if (outcome.kind === 'app-not-found') {
+    unlinkSafe(savedPath, 'app not found')
+    return reply(404, { error: 'App not found' })
+  }
+  if (outcome.kind === 'reject-null-bundle') {
+    unlinkSafe(savedPath, 'rejected upload')
+    return reply(400, { error: nullBundleMessage(aaptFound) })
+  }
+  const result = { lastInsertRowid: outcome.buildId }
+
+  const build = db.prepare(`
+    SELECT b.id, b.app_id, ap.name, b.version_name, b.build_number, b.binary_version_name, b.binary_build_number,
+           b.version_label, b.bundle_id, b.status_label, b.platform, b.uploaded_at
+    FROM builds_effective b LEFT JOIN apps ap ON ap.id = b.app_id
+    WHERE b.id = ?
+  `).get(result.lastInsertRowid) as BuildRowWithBinary
+
+  return reply(201, withBinary(build))
+}
+
 export function handleUploadBuild(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -684,107 +801,8 @@ export function handleUploadBuild(
       return json(res, 400, { error: fileError })
     }
     if (!savedPath) return json(res, 400, { error: 'File required' })
-    // Before any archive work, so a refused request does not pay for validating it.
-    const label = clampLabel(fields.label)
-    const versionInput = cleanBuildText(fields.version_name)
-    const buildInput = cleanBuildText(fields.build_number)
-    if (versionInput === false || buildInput === false) {
-      unlinkSafe(savedPath, 'rejected upload')
-      return json(res, 400, { error: `version_name and build_number are at most ${MAX_BUILD_TEXT} characters` })
-    }
-
-    const kind = buildFileKind(originalName)
-    const isIos = kind === 'ios-zip' || kind === 'ios-tar'
-    // What the file is, not the caller's `platform` field: it decides which of the app's IDs the build's becomes.
-    const platform: Platform = isIos ? 'ios' : 'android'
-    const status = ['Backlog', 'In Progress', 'Done', 'Rejected'].includes(fields.status)
-      ? fields.status : null
-
-    let bundleId: string | null = null
-    let versionName: string | null = null
-    let buildNumber: string | null = null
-    let resolvedAppName: string | null = null
-    let aaptFound = true // only updated in the android branch — ios doesn't use aapt
-
-    if (isIos) {
-      // .tar.gz 는 설치 전에 traversal/symlink/bomb/손상을 걸러낸다 (R7).
-      if (kind === 'ios-tar') {
-        const tarError = await validateTarGz(savedPath)
-        if (tarError) {
-          unlinkSafe(savedPath, 'rejected upload')
-          return json(res, 400, { error: tarError })
-        }
-      }
-
-      const info = extractAppInfo(savedPath)
-      if (info === null) {
-        fs.unlinkSync(savedPath)
-        return json(res, 400, { error: 'No .app directory found in the archive. Upload a .app.zip or .tar.gz that contains a .app directory.' })
-      }
-
-      // lipo 슬라이스 검증 (macOS only; Linux에서는 null → skip)
-      const appDir = findAppDir(savedPath)
-      if (appDir) {
-        const sliceOk = hasSimulatorSlice(savedPath, appDir)
-        if (sliceOk === false) {
-          fs.unlinkSync(savedPath)
-          return json(res, 400, { error: 'This build contains device-only slices. Build for iphonesimulator to include a simulator slice.' })
-        }
-      }
-
-      bundleId     = info.bundleId
-      versionName  = info.versionName
-      buildNumber  = info.buildNumber
-      resolvedAppName = info.appName
-    } else {
-      const info = extractApkInfo(savedPath)
-      bundleId        = info.bundleId
-      versionName     = info.versionName
-      buildNumber     = info.buildNumber
-      resolvedAppName = info.appName
-      aaptFound       = info.aaptFound
-    }
-
-    // Not the label: it is a note on the build, and naming an app after "staging" is how the two used to mix (#1084).
-    const appName = resolvedAppName ?? stripArchiveExt(originalName)
-
-    const db = getDb()
-    const filePath = savedPath
-    // Routing can add an ID and widen the app's platform before the build row goes in; one transaction, so a failed
-    // insert leaves no ID behind on an app that never got the build.
-    const outcome = db.transaction(() => {
-      const route = routeUploadToApp(db, {
-        appId: fields.app_id ? Number(fields.app_id) : null,
-        bundleId, appName, platform,
-        isAndroidArtifact: !isIos, // from the uploaded file kind, not the caller-supplied platform field
-      })
-      if (route.kind !== 'ok') return route
-      const result = db.prepare(`
-        INSERT INTO builds (app_id, version_name, build_number, version_name_override, build_number_override,
-                            bundle_id, status_label, file_path, label, version_label, uploader_id, platform)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(route.appId, versionName, buildNumber, overrideOf(versionInput, versionName), overrideOf(buildInput, buildNumber),
-        bundleId, status, filePath, label, label, auth.userId, platform)
-      return { kind: 'inserted' as const, buildId: result.lastInsertRowid }
-    })()
-    if (outcome.kind === 'app-not-found') {
-      unlinkSafe(savedPath, 'app not found')
-      return json(res, 404, { error: 'App not found' })
-    }
-    if (outcome.kind === 'reject-null-bundle') {
-      unlinkSafe(savedPath, 'rejected upload')
-      return json(res, 400, { error: nullBundleMessage(aaptFound) })
-    }
-    const result = { lastInsertRowid: outcome.buildId }
-
-    const build = db.prepare(`
-      SELECT b.id, b.app_id, ap.name, b.version_name, b.build_number, b.binary_version_name, b.binary_build_number,
-             b.version_label, b.bundle_id, b.status_label, b.platform, b.uploaded_at
-      FROM builds_effective b LEFT JOIN apps ap ON ap.id = b.app_id
-      WHERE b.id = ?
-    `).get(result.lastInsertRowid) as BuildRowWithBinary
-
-    json(res, 201, withBinary(build))
+    const r = await ingestBuildFile(savedPath, originalName, fields, auth.userId)
+    json(res, r.status, r.body)
   })
 
   bb.on('error', () => json(res, 500, { error: 'Upload failed' }))
