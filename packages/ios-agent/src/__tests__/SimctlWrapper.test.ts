@@ -42,6 +42,27 @@ function mockRunner(outputs: Record<string, string> = {}): SimctlRunner {
 }
 
 describe('SimctlWrapper', () => {
+  const bootId = 'ea99ad18-2f2e-4d04-844f-47f92f247d2c'
+
+  it('passes the marker into the new boot and reads it back asynchronously', async () => {
+    const runner = mockRunner({ getenv: `${bootId}\n` })
+    const simctl = new SimctlWrapper(runner)
+    await simctl.boot('a', bootId)
+    expect(runner.execWithOpts).toHaveBeenCalledWith(expect.objectContaining({
+      env: expect.objectContaining({ SIMCTL_CHILD_TAPFLOW_BOOT_ID: bootId }),
+    }), 'boot', 'a')
+    await expect(simctl.readBootId('a')).resolves.toBe(bootId)
+    expect(runner.execWithOpts).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: expect.any(Number) }), 'getenv', 'a', 'TAPFLOW_BOOT_ID')
+  })
+
+  it('does not report a malformed or unreadable marker', async () => {
+    const runner = mockRunner({ getenv: 'malformed' })
+    const simctl = new SimctlWrapper(runner)
+    await expect(simctl.readBootId('a')).resolves.toBeUndefined()
+    vi.mocked(runner.execWithOpts).mockRejectedValueOnce(new Error('missing'))
+    await expect(simctl.readBootId('a')).resolves.toBeUndefined()
+  })
+
   // A multi-panel device (iPhone Duo) is told apart by its type's capabilities.plist, read once per connect
   // and only for the types present. Mutations: count every display (TVOut and CarPlay then make every
   // phone "multi-panel"); read every type; let one unreadable plist fail the whole lookup.

@@ -1,0 +1,8 @@
+---
+"@tapflowio/protocol": patch
+"@tapflowio/relay": patch
+"@tapflowio/ios-agent": patch
+"@tapflowio/agent-core": patch
+---
+
+Preserve warm iOS runner-pool eligibility after the agent reconnects past grace. The WebSocket protocol adds an optional UUID `bootId` to device reports and the `device:ready` payload. The relay restores a recorded automated boot when the agent reports the same live ID.

@@ -23,6 +23,31 @@ function setup(baseline: DeviceReport[], ...reads: Array<DeviceReport[] | Error>
 }
 
 describe('DeviceListWatcher (#1085)', () => {
+  it('reports a boot marker disappearing, even if the device is still booted', async () => {
+    const booted = { ...A, status: 'booted' as const }
+    const { watcher, sent } = setup([{ ...booted, bootId: 'first' }], [booted])
+    await watcher.tick()
+    expect(sent).toEqual([[booted]])
+    watcher.stop()
+  })
+
+  it('drops a read in flight when the agent reports a new boot marker', async () => {
+    const sent = vi.fn()
+    let finish!: (devices: DeviceReport[]) => void
+    const watcher = new DeviceListWatcher({ read: () => new Promise(resolve => { finish = resolve }), send: sent })
+    watcher.start([A])
+    const stale = watcher.tick()
+    watcher.noteBootId('a', 'current')
+    finish([{ ...A, name: 'Older reading' }])
+    await stale
+    expect(sent).not.toHaveBeenCalled()
+    const current = watcher.tick()
+    finish([A])
+    await current
+    expect(sent).toHaveBeenCalledWith([A])
+    watcher.stop()
+  })
+
   it('sends nothing while the list is the one registered', async () => {
     const { watcher, sent } = setup([A], [A], [A])
     await watcher.tick()

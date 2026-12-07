@@ -96,7 +96,7 @@ export interface Session {
    *  it matters: it is what the per-Mac automation cap counts and shuts down (`admission/capacity.ts`). Set when
    *  the relay forwards a cold boot, undone if that boot fails or turns out warm, cleared on `shutdown-done`.
    *  Absent after a relay restart, which counts nothing rather than guess. */
-  lastBoot?: { booterClass: BooterClass; at: number }
+  lastBoot?: { booterClass: BooterClass; at: number; bootId?: string }
   /** The boot `lastBoot` was set for, and what it held before, so a failure or a warm ready can put it back. */
   lastBootPending?: { requestId: string; prev: Session['lastBoot'] }
   /** A boot whose record expired unanswered, kept so a ready that arrives after all is recorded as the boot it was —

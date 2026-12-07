@@ -34,7 +34,7 @@ export class DeviceListWatcher {
   private missingOnce = new Set<string>()
   private timer: ReturnType<typeof setInterval> | null = null
   private reading = false
-  /** Bumped by `start` and `stop`, so a read that outlives either is dropped instead of sent on a newer connection. */
+  /** Invalidates reads superseded by a new connection or a direct device event. */
   private generation = 0
   private readonly intervalMs: number
 
@@ -55,6 +55,12 @@ export class DeviceListWatcher {
     this.missingOnce.clear()
     // `reading` is left as it is: a read still pending from the last connection holds the next one back too, or a
     // wedged `simctl` would gain another read per reconnect. Its result is dropped by the generation check.
+  }
+
+  /** A ready/shutdown event carries newer evidence than a list read already in flight. */
+  noteBootId(deviceId: string, bootId: string | undefined): void {
+    this.generation++
+    this.sent = this.sent.map(device => device.id === deviceId ? { ...device, bootId } : device)
   }
 
   /** One read. Public so a test can drive it without waiting out the interval. */
@@ -106,7 +112,7 @@ function changed(sent: DeviceReport[], next: DeviceReport[]): boolean {
   return next.some((d) => {
     const prev = before.get(d.id)
     if (!prev) return true
-    if (prev.name !== d.name || prev.formFactor !== d.formFactor) return true
+    if (prev.name !== d.name || prev.formFactor !== d.formFactor || prev.bootId !== d.bootId) return true
     return d.osVersion !== undefined && d.osVersion !== prev.osVersion
   })
 }

@@ -7,6 +7,7 @@ import { randomUUID } from 'crypto'
 import type { Duplex } from 'stream'
 import { WebSocketServer, WebSocket } from 'ws'
 import { SessionManager, isAiClientKind } from './SessionManager.js'
+import { BootProvenance } from './BootProvenance.js'
 import type { AgentIdentity, InstalledBuild, Session } from './SessionManager.js'
 import type { AgentResources } from './types.js'
 import type { DeviceDetails, UIElement } from './types.js'
@@ -367,6 +368,7 @@ export class RelayServer {
   private tunnelServer: http.Server | https.Server | null = null
   private wss: WebSocketServer
   private sessions: SessionManager
+  private readonly bootProvenance = new BootProvenance()
   private publicDir: string
   private uploadsDir: string
   private router: Router
@@ -591,6 +593,7 @@ export class RelayServer {
     /** What answers it at a rebind. Not only boots (#1139): a replay's `device:keyboard-set` and `device:run-reset`
      *  are stranded the same way, and the run reset's waiter is minutes long. */
     errorType: PendingErrorType
+    booterClass?: BooterClass
   }>()
 
   constructor(private readonly options: { port: number; publicDir?: string; uploadsDir?: string; idleTimeoutMs?: number; wsBackpressureBytes?: number; screenshotTimeoutMs?: number; uiTreeTimeoutMs?: number; trustedProxies?: string[]; corsOrigins?: string[]; tls?: { cert: string; key: string }; agentGraceMs?: number; pendingBootTtlMs?: number; bootGate?: Partial<GateTiming>; evictionGraceMs?: number; tunnel?: TunnelRuntime; tunnelPort?: number; launchDefaults?: LaunchDefaults }) {
@@ -1868,7 +1871,10 @@ export class RelayServer {
         if (this.ownsSession(ws, ended)) {
           // Silently: the holder ended it, and the shutdown may still complete on the device — saying it
           // failed would be a guess. The caller keeps its own deadline, as it did before #567.
-          if (ended) this.settleShutdownRequesters(ended, null)
+          if (ended) {
+            this.settleShutdownRequesters(ended, null)
+            this.bootProvenance.forget(ended)
+          }
           this.removeSession(msg.sessionId)
         }
         break
@@ -1989,6 +1995,7 @@ export class RelayServer {
         this.gateEvent({ kind: 'shutdown-done', sessionId: msg.sessionId })
         const session = this.sessions.get(msg.sessionId)
         if (!session) break
+        this.bootProvenance.forget(session)
         this.sessions.updateDeviceStatus(session.id, 'shutdown')
         this.sessions.setReadySent(session.id, false)
         this.sessions.setDeviceServiceTier(session.id, undefined)
@@ -2029,6 +2036,8 @@ export class RelayServer {
         // an agent that omits it resolves no session here, exactly as before.
         if (msg.sessionId === undefined) break
         // Correlated only: a replay or an old agent's id-less ready answers no tracked boot.
+        const tracked = msg.requestId ? this.pendingBoots.get(this.bootKey(msg.sessionId, msg.requestId)) : undefined
+        const boot = tracked?.agentSocket === ws && tracked.errorType === 'device:boot-error' ? tracked : undefined
         this.settleBoot(msg.sessionId, msg.requestId)
         const session = this.sessions.get(msg.sessionId)
         if (!session) break
@@ -2043,7 +2052,12 @@ export class RelayServer {
         // The steps were taken on a device that has since been off; replaying them would start somewhere else.
         if (facts.cold !== false) this.captures.seal(session.id)
         if (facts.serviceTier !== undefined) this.sessions.setDeviceServiceTier(session.id, facts.serviceTier)
+        if (boot && facts.cold === true) this.bootProvenance.forget(session)
         this.settleLastBoot(session, msg.requestId, facts.cold)
+        if (boot?.booterClass === 'automated' && facts.cold === true && facts.bootId
+          && (session.owner === null || isAiClientKind(session.holderKind))) {
+          this.bootProvenance.remember(session, facts.bootId)
+        }
         this.gateEvent({ kind: 'ready', hostKey: hostKeyOf(session), sessionId: session.id, cold: facts.cold })
         this.sessions.updateDeviceStatus(session.id, 'booted')
         this.sessions.setReadySent(session.id, true)
@@ -2671,7 +2685,7 @@ export class RelayServer {
     }
     // Tracked by the socket it actually goes to (#885): a rebind invalidates only the boots
     // tied to the replaced socket, so a boot dispatched after the rebind stays answerable.
-    this.rememberBoot(msg.sessionId, msg.requestId, boot.session.agentSocket)
+    this.rememberBoot(msg.sessionId, msg.requestId, boot.session.agentSocket, 'device:boot-error', booterClass)
     this.sessions.noteBootSent(msg.sessionId)
     // `=== 'full-erase'`, never truthy: the dashboard sends `app-only` on every boot, which erases nothing.
     if (msg.payload.resetMode === 'full-erase' || msg.payload.runReset) this.forgetInstall(boot.session, 'The device is being reset')
@@ -2693,13 +2707,13 @@ export class RelayServer {
 
   /** Record a boot, or another request a rebind strands, against the agent socket it was dispatched to. The door
    *  guarantees both ids. */
-  private rememberBoot(sessionId: string, requestId: string, agentSocket: WebSocket, errorType: PendingErrorType = 'device:boot-error'): void {
+  private rememberBoot(sessionId: string, requestId: string, agentSocket: WebSocket, errorType: PendingErrorType, booterClass?: BooterClass): void {
     const key = this.bootKey(sessionId, requestId)
     // Replacing, not doubling: a client never reuses a correlator, but forgetting the old timer
     // here is what keeps a replaced entry from firing after its successor was settled.
     this.forgetBoot(key)
     const timer = setTimeout(() => this.forgetBoot(key), this.pendingBootTtlMs)
-    this.pendingBoots.set(key, { sessionId, requestId, agentSocket, timer, errorType })
+    this.pendingBoots.set(key, { sessionId, requestId, agentSocket, timer, errorType, booterClass })
   }
 
   /** The one way an entry leaves: every removal path funnels through here so no timer survives it. */
@@ -2951,6 +2965,11 @@ export class RelayServer {
     const freshIds = this.sessions.create(ws, fresh, msg.agentName, msg.platform, msg.agentId, msg.capabilities)
     const byDeviceId = new Map(rebound)
     fresh.forEach((d, i) => byDeviceId.set(d.id, freshIds[i]!))
+    this.bootProvenance.reconcile(agent, new Map(devices.map(device => [device.id, device])))
+    for (const device of devices) {
+      const session = this.sessions.get(byDeviceId.get(device.id)!)
+      if (session) this.bootProvenance.apply(session, device)
+    }
     // Keyed by deviceId, not by position. The old form paired `msg.devices[i]` with `sessionIds[i]`,
     // which only held while every device got a session — now that some are rebound, the arrays have
     // different lengths and index alignment would hand the agent someone else's session id.
@@ -3008,6 +3027,7 @@ export class RelayServer {
       return
     }
     const devices = new Map(msg.devices.map((d) => [d.id, d]))
+    this.bootProvenance.reconcile(agent, devices)
     const current = this.sessions.getAllByAgentSocket(ws)
     const removed: Array<{ deviceId: string; sessionId: string }> = []
     let kept = 0
@@ -3015,8 +3035,10 @@ export class RelayServer {
       const report = devices.get(s.deviceId)
       if (report) {
         this.sessions.refreshDevice(s.id, report)
+        this.bootProvenance.apply(s, report)
         continue
       }
+      this.bootProvenance.forget(s)
       s.deviceGone = true
       if (this.sessions.goneAndVacant(s)) {
         removed.push({ deviceId: s.deviceId, sessionId: s.id })
@@ -3030,6 +3052,10 @@ export class RelayServer {
     const fresh = [...devices.values()].filter((d) => !known.has(d.id))
     const ids = this.sessions.create(ws, fresh, agent.agentName, agent.agentPlatform, agent.agentId, agent.agentCapabilities)
     const added = fresh.map((d, i) => ({ deviceId: d.id, sessionId: ids[i]! }))
+    for (const [index, device] of fresh.entries()) {
+      const session = this.sessions.get(ids[index]!)
+      if (session) this.bootProvenance.apply(session, device)
+    }
     this.sendTo(ws, { type: 'agent:devices-applied', added, removed })
     if (added.length > 0 || removed.length > 0 || kept > 0) {
       this.pushLog(`devices updated: ${agent.agentName || agent.agentId || 'unknown'} — +${added.length} −${removed.length}` +
@@ -3326,6 +3352,7 @@ export class RelayServer {
         this.sendTo(ws, { type: 'error', sessionId: msg.sessionId, message, reason })
         return
       }
+      if (!isAiClientKind(msg.clientKind)) this.bootProvenance.manualHold(session)
       this.captures.noteJoin(msg.sessionId, captureHolder(session))
       // A holder whose socket stopped answering can be replaced by a join before its close is seen, and the close then
       // finds no session to disarm: the newcomer's device must not stay observed for it (pre-PR review).

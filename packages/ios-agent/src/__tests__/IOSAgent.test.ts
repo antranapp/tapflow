@@ -203,6 +203,7 @@ function mockSimctl(booted: boolean | 'unknown' = false): SimctlWrapper {
     ]),
     formFactorsByType: vi.fn().mockResolvedValue(new Map([['type-iphone-15', 'phone']])),
     boot: vi.fn().mockResolvedValue(undefined),
+    readBootId: vi.fn().mockResolvedValue(undefined),
     shutdown: vi.fn().mockResolvedValue(undefined),
     erase: vi.fn().mockResolvedValue(undefined),
     uninstallApp: vi.fn().mockResolvedValue(undefined),

@@ -776,6 +776,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     const devices = this.deviceFilter
       ? allDevices.filter((d) => d.name === this.deviceFilter || d.id === this.deviceFilter)
       : allDevices
+    // Sample the live marker alongside device-type and input-route discovery, which also run at registration.
+    const bootMarkers = new Map(devices.filter(d => d.status === 'booted').map(d => [d.id, this.simctl.readBootId(d.id)]))
     // An answer the lookup cannot give costs the field, not the register: a viewer draws a device with
     // no form factor as a phone, which is what it did before there was one. A reconnect falls back to
     // the last answer rather than to none (see `formFactors`).
@@ -838,16 +840,17 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         offered = offered.filter((d) => !this.multiPanelDevices.has(d.id))
       }
     }
-    return offered.map((d) => ({
+    return Promise.all(offered.map(async (d) => ({
       id: d.id,
       name: d.name,
       platform: d.platform,
       status: d.status,
+      bootId: await bootMarkers.get(d.id),
       osVersion: d.osVersion,
       // A device with more than one panel folds, whatever its product family says (the Duo is an iPhone).
       formFactor: this.multiPanelDevices.has(d.id) ? 'foldable' : d.typeId ? this.formFactors.get(d.typeId) : undefined,
       serviceTier: this.reportedTier(d),
-    }))
+    })))
   }
 
   /** The relay made sessions for devices that appeared and removed the ones for devices that left (#1085). A removed
@@ -1340,7 +1343,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   // `requestId` is a parameter, never a field on `state`: `bootSeq` exists because two boots overlap,
   // and a correlator hoisted onto shared state would answer the first request with the second's id.
   // Optional because the relay's idle timer boots nothing — but every *browser* boot carries one.
-  private async handleDeviceBoot(sessionId: string, deviceId: string, fullErase = false, acceptH264 = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, warmTree = false, serviceTier?: ServiceTier, runReset?: RunResetRequest, observed = false, touchObservations = false): Promise<void> {
+  private async handleDeviceBoot(sessionId: string, deviceId: string, fullErase = false, acceptH264 = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, automated = false, serviceTier?: ServiceTier, runReset?: RunResetRequest, observed = false, touchObservations = false): Promise<void> {
     const state = this.deviceStates.get(sessionId)
     // Split, because the two halves are not the same kind of nothing. No open control channel means the
     // answer itself has nowhere to go, so this is the one abandonment that stays silent — and the caller
@@ -1391,6 +1394,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // Read before anything below changes it: a Full reset shuts the device down itself, and `unknown`
       // (booting, shutting down) is a device paying a boot's cost now.
       const cold = fullErase || retier || target.status !== 'booted'
+      const marker = cold && automated && requestId ? randomUUID() : undefined
+      const bootArgs: [string, ...string[]] = marker ? [deviceId, marker] : [deviceId]
       // A device this boot brings up gets a new helper and fresh readings. One left from before was serving a
       // simulator that is gone — shut down outside tapflow (DeviceHub quitting takes every one), or about to be
       // — and kept, the boot waited out its respawn cooldown and started from the panel lit before.
@@ -1442,7 +1447,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         // After the erase, not before: a failed erase boots the device back as it was found, and the tier is part of
         // that. The overrides live on the host, so the erase does not touch them either way.
         this.prepareTier(target, serviceTier)
-        await this.simctl.boot(deviceId)
+        await this.simctl.boot(...bootArgs)
       } else {
         // Unconditionally, including when the list above said `booted`. That reading is already
         // stale by the time we act on it — a tester can ⌘Q the simulator, or run `simctl shutdown`,
@@ -1463,7 +1468,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         } else if (leanSupported(target.osVersion) && !sameServiceTier(this.leanStore.currentTier(deviceId), this.defaultTier())) {
           logger.info(`Service tier: ${target.name} is already running, so ${this.defaultTier().name} applies from its next boot`)
         }
-        await this.bootWithZombieRecovery(deviceId)
+        await this.bootWithZombieRecovery(deviceId, marker)
       }
 
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
@@ -1590,9 +1595,12 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       await interaction?.warm().catch((error: unknown) => {
         logger.warn(`Could not warm interaction backend: ${(error as Error).message}`)
       })
+      const liveMarker = await this.simctl.readBootId(deviceId)
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+      const bootId = !cold || liveMarker === marker ? liveMarker : undefined
+      if (cold) this.deviceWatcher.noteBootId(deviceId, bootId)
       this.ownedDevices.add(deviceId)
-      this.sendMsg({ type: 'device:ready', sessionId, requestId, payload: { deviceId, cold, serviceTier: this.reportedTier(target), ...(runResetReport ? { runReset: runResetReport } : {}) } })
+      this.sendMsg({ type: 'device:ready', sessionId, requestId, payload: { deviceId, cold, bootId, serviceTier: this.reportedTier(target), ...(runResetReport ? { runReset: runResetReport } : {}) } })
       this.raiseAppLogWatch(state)
       // The unsolicited report the protocol names on `device:ready`. It follows the ready rather than
       // riding inside it: a tester whose device just came up can arm the toggle in the same breath, and
@@ -1602,7 +1610,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // An automation client's first selector step would otherwise spend the runner's cold start inside its timeout, and
       // a person Flow Capture records would have their first field read only after it (~12 s measured, #1135).
       const readyInteraction = this.interactions.get(sessionId)
-      if (warmTree && (!readyInteraction || (readyInteraction === interaction && !externalTree))) this.uiTreeReader.warm(deviceId)
+      if (automated && (!readyInteraction || (readyInteraction === interaction && !externalTree))) this.uiTreeReader.warm(deviceId)
       else this.uiTreeReader.unkeep(deviceId)
 
       // Sync AppleKeyboards after ready — fire-and-forget so streaming isn't delayed.
@@ -1633,14 +1641,15 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   // Boot a device, auto-recovering from a vanished data dir. simctl lists the device
   // as available but `boot` fails; erase regenerates the data and we retry once. Guarded
   // by isDeviceMissingError so an unrelated boot failure never erases a healthy device.
-  private async bootWithZombieRecovery(deviceId: string): Promise<void> {
+  private async bootWithZombieRecovery(deviceId: string, marker?: string): Promise<void> {
+    const args: [string, ...string[]] = marker ? [deviceId, marker] : [deviceId]
     try {
-      await this.simctl.boot(deviceId)
+      await this.simctl.boot(...args)
     } catch (e) {
       if (!isDeviceMissingError(e)) throw e
       logger.warn(`iOS device ${deviceId} data missing on disk — erasing to recover, retrying boot once`)
       await this.simctl.erase(deviceId)
-      await this.simctl.boot(deviceId)
+      await this.simctl.boot(...args)
     }
   }
 
@@ -2048,6 +2057,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // driving. `cleanupDeviceState` deliberately does not clear it at all: that path is a relay
       // disconnect, where the device outlives the session and ownership is the thing worth keeping.
       this.ownedDevices.delete(deviceId)
+      this.deviceWatcher.noteBootId(deviceId, undefined)
       this.sendMsg({
         type: 'device:shutdown-done',
         sessionId,
