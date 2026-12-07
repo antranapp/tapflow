@@ -167,6 +167,7 @@ import { AppAccessibility } from './AppAccessibility.js'
 import { DispatchLog } from './DispatchLog.js'
 import { landingOf, MAX_DISPATCH_LAG_MS, KEYBOARD_INHERIT_MS, pickDispatch, SPRINGBOARD, springBoardSurface, type GestureSpan } from './touchLanding.js'
 import { DeviceChromeLoader, type ChromeData, type ChromePanel } from './DeviceChromeLoader.js'
+import { readTreeAfterRotation, treeRotationClock, type TreeRotation, type TreeRotationClock } from './TreeAfterRotation.js'
 import { TypePanels, panelFrame } from './TypePanels.js'
 import { KEY_CODE_MAP, MODIFIER_BITS } from './KeyCodeMap.js'
 
@@ -191,6 +192,7 @@ export interface IOSAgentOptions {
   /** Backend selected for MCP holders. Defaults to TAPFLOW_INTERACTION_IOS or native. */
   interactionBackend?: string
   uiTreeSource?: string
+  treeRotationClock?: TreeRotationClock
 
   /** How often the device list is re-read for a relay that takes updates. Injectable for tests. */
   deviceRereadMs?: number
@@ -344,6 +346,7 @@ interface DeviceState {
   chromeSettled: boolean
   /** The `streamRotation` the last `session:chrome` carried — a turn within one panel re-sends the same frame. */
   sentRotation: ChromeData['streamRotation']
+  treeRotation?: TreeRotation
   /** The `scaleBasis` the last `session:chrome` carried. */
   sentBasis: number | undefined
   // tracks whether the software keyboard is currently visible so we can send ⌘K
@@ -506,6 +509,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   private readonly interactions = new Map<string, IOSInteraction>()
   private readonly interactionReleases = new Map<string, Promise<void>>()
   private readonly touchClock: () => number
+  private readonly treeClock: TreeRotationClock
   private readonly appLogStreamDeps: AppLogStreamDeps
   private readonly appLogWatchDeps: AppLogWatchDeps
   private readonly appLogWatchRefreshRetryMs: number
@@ -589,6 +593,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     this.interactionName = options.interactionBackend ?? process.env.TAPFLOW_INTERACTION_IOS ?? 'native'
     this.uiTreeSource = options.uiTreeSource ?? process.env.TAPFLOW_UI_TREE_IOS ?? 'native'
     this.touchClock = options.touchClock ?? Date.now
+    this.treeClock = options.treeRotationClock ?? treeRotationClock
     this.appLogStreamDeps = options.appLogStreamDeps ?? (process.env.VITEST ? inertAppLogStreamDeps : defaultAppLogStreamDeps)
     this.appLogWatchDeps = options.appLogWatchDeps ?? (process.env.VITEST ? inertAppLogWatchDeps : defaultAppLogWatchDeps)
     this.appLogWatchRefreshRetryMs = options.appLogWatchRefreshRetryMs ?? APP_LOG_WATCH_REFRESH_RETRY_MS
@@ -2500,20 +2505,22 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
    * the other landscape would show it upside down — and is met only there; `portrait` means upright. A device
    * whose orientation cannot be read or remembered (an agent restarted under it) is stood up first.
    */
-  private async turnSingle(deviceId: string, direction?: 'clockwise' | 'counterclockwise', target?: 'portrait' | 'landscape'): Promise<void> {
-    const held = (await this.heldSingle(deviceId)) ?? (await this.standUp(deviceId))
+  private async turnSingle(deviceId: string, direction?: 'clockwise' | 'counterclockwise', target?: 'portrait' | 'landscape'): Promise<boolean> {
+    const seen = await this.heldSingle(deviceId)
+    const held = seen ?? await this.standUp(deviceId)
     const want: DeviceOrientation | null = direction ? turned(held, direction)
       : target === 'portrait' ? (held === 'portrait' ? null : 'portrait')
       : target === 'landscape' ? (held === 'landscapeLeft' ? null : 'landscapeLeft')
       : (held === 'portrait' ? 'landscapeLeft' : 'portrait')
-    if (!want) return
+    if (!want) return seen === null
     await this.simctl.rotate(deviceId, PURPLE_ARGS[want])
     // Read back once; a host that cannot read at all remembers what it set instead of waiting out the settle.
     const back = await this.physical.read(deviceId)
-    if (!back) { this.physical.note(deviceId, want); return }
+    if (!back) { this.physical.note(deviceId, want); return true }
     if (back !== want && !(await this.physical.await(deviceId, (o) => o === want, ROTATE_SETTLE_MS))) {
       logger.warn(`rotate ${deviceId}: asked for ${want}, still ${this.physical.last(deviceId) ?? 'unread'} after ${ROTATE_SETTLE_MS}ms`)
     }
+    return this.physical.last(deviceId) === want
   }
 
   /** Re-send the frame each session on this device already has, with the turn it is held at now. */
@@ -3184,11 +3191,18 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         void this.enqueueRotation(state.deviceId, async () => {
           const live = this.deviceStates.get(sessionId) ?? state
           if (this.multiPanelDevices.has(live.deviceId)) {
+            const before = this.chromeRotation(live.deviceId)
             await this.turnHeld(live.deviceId, payload?.direction, target)
+            if (this.chromeRotation(live.deviceId) !== before) live.treeRotation = { at: this.treeClock.now() }
             this.applyLitPanel(live.deviceId)
             return
           }
-          await this.turnSingle(live.deviceId, payload?.direction, target)
+          if (await this.turnSingle(live.deviceId, payload?.direction, target)) {
+            const turn = this.chromeRotation(live.deviceId)
+            const { logicalWidth: width, logicalHeight: height } = live.loadedChrome ?? {}
+            const aspect = width && height ? (turn === 90 || turn === 270 ? width / height : height / width) : undefined
+            live.treeRotation = { at: this.treeClock.now(), aspect }
+          }
           this.resendTurn(live.deviceId)
           await this.interactions.get(sessionId)?.invalidateGeometry()
         })
@@ -3727,11 +3741,18 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       if (mcp && !interaction) throw new PlatformError('No booted device')
       const source = await interaction?.treeSource(() => this.uiTreeReader.stopIfDevice(deviceId))
       if (!interaction) await this.interactionReleases.get(deviceId)
+      const turning = this.rotations.get(deviceId)
+      if (turning) await turning
       if (!current()) return
       external = source !== undefined
       logger.debug(`UI tree ${external ? 'agent-device' : 'native'} ${sessionId} ${requestId}`)
       // A bound source's read failure is a query error. Falling back here can attach a second XCTest runner.
-      const tree = await (source ?? this.nativeInteraction(state)).queryUITree()
+      const reader = source ?? this.nativeInteraction(state)
+      const tree = await readTreeAfterRotation(() => {
+        if (!current()) throw new PlatformError('UI tree session changed')
+        return reader.queryUITree()
+      }, state.treeRotation, this.treeClock,
+        () => logger.warn(`UI tree rotation deadline for ${deviceId}; returning the last window geometry`))
       if (current()) this.sendMsg({ type: 'ui:tree:response', sessionId, requestId, ...tree })
     } catch (error) {
       if (!current()) return

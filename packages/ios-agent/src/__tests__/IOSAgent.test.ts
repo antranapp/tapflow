@@ -127,6 +127,7 @@ import { AgentDeviceBackend, type InteractionTree } from '@tapflowio/agent-core'
 import { LEAN_LABELS } from '../leanLabels'
 import { TouchHelper } from '../TouchHelper'
 import { XCUITreeReader } from '../XCUITreeReader'
+import { parseTreeTextWithAspect } from '../xcuiTree'
 import { AppObserver, type AppTouch, type AppTouchReport } from '../AppObserver'
 import { AppAccessibility } from '../AppAccessibility'
 import { DispatchLog } from '../DispatchLog'
@@ -836,7 +837,7 @@ describe('IOSAgent', () => {
     const nativeTree: InteractionTree = { elements: [], aspect: 2 }
     const externalTree: InteractionTree = { elements: [], interfaceTurn: 270, aspect: 0.5 }
 
-    async function setup(options: { interactionBackend?: string; uiTreeSource?: string }, doctorError?: string) {
+    async function setup(options: ConstructorParameters<typeof IOSAgent>[0], doctorError?: string) {
       vi.stubEnv('TAPFLOW_UI_TREE_IOS', undefined)
       const start = vi.spyOn(AgentDeviceBackend.prototype, 'start').mockImplementation(async function (this: AgentDeviceBackend) {
         if (doctorError) throw new Error(doctorError)
@@ -852,11 +853,13 @@ describe('IOSAgent', () => {
       const agent = new IOSAgent({ interactionBackend: 'native', ...options }, mockSimctl(true))
       await agent.connect(`ws://localhost:${port}`)
       const internals = agent as unknown as {
+        deviceStates: Map<string, { loadedChrome: Pick<ChromeData, 'logicalWidth' | 'logicalHeight'> }>
         lastBundleIds: Map<string, string>
         handleRelayMessage(msg: { type: string; sessionId: string; requestId?: string; payload?: unknown }): void
         sendMsg(msg: { type: string; requestId?: string }): void
       }
       internals.lastBundleIds.set('dev-1', 'com.app')
+      internals.deviceStates.get(agent.sessionId!)!.loadedChrome = { logicalWidth: 402, logicalHeight: 874 }
       const sent = vi.spyOn(internals, 'sendMsg')
       const emit = (type: string, payload?: unknown, requestId?: string) =>
         internals.handleRelayMessage({ type, sessionId: agent.sessionId!, requestId, payload })
@@ -939,6 +942,93 @@ describe('IOSAgent', () => {
         expect(await h.query('next')).toMatchObject({ type: 'ui:tree:response', ...externalTree })
         expect(h.snapshot).toHaveBeenCalledTimes(3)
         expect(h.readNative).toHaveBeenCalledTimes(0)
+      } finally { h.agent.disconnect() }
+    })
+
+    const fromRotation = (window: string, hold: string): InteractionTree => ({
+      interfaceTurn: 270,
+      ...parseTreeTextWithAspect([
+        'Element subtree:',
+        `Window (Main), 0x1, ${window}`,
+        `StaticText, 0x2, ${hold}, identifier: 'gesture.hold', label: 'Hold me'`,
+      ].join('\n')),
+    })
+    const transient = fromRotation('{{-6.2, 42.0}, {924.3, 266.6}}', '{{83.3, 95.2}, {711.8, 39.8}}')
+    const settled = fromRotation('{{0.0, 0.0}, {874.0, 402.0}}', '{{82.0, 88.3}, {710.0, 64.0}}')
+
+    function rotationClock() {
+      let now = 0
+      const sleep = vi.fn(async (ms: number, signal?: AbortSignal) => {
+        if (signal) {
+          await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+        } else {
+          now += ms
+        }
+      })
+      return { now: () => now, sleep }
+    }
+
+    it.each(['native', 'agent-device'])('returns settled geometry after rotating with the %s tree source', async (uiTreeSource) => {
+      const clock = rotationClock()
+      const h = await setup({ uiTreeSource, treeRotationClock: clock })
+      const source = uiTreeSource === 'native' ? h.readNative : h.snapshot
+      source.mockResolvedValueOnce(transient).mockResolvedValueOnce(settled)
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('input:rotate', { orientation: 'landscape' })
+        expect(await h.query('after-rotate')).toMatchObject({ type: 'ui:tree:response', ...settled })
+        expect(source).toHaveBeenCalledTimes(2)
+        expect(clock.now()).toBeGreaterThan(0)
+      } finally { h.agent.disconnect() }
+    })
+
+    it('returns the last small-window tree by the rotation deadline', async () => {
+      const clock = rotationClock()
+      const h = await setup({ treeRotationClock: clock })
+      const warn = vi.spyOn(console, 'warn')
+      h.readNative.mockResolvedValueOnce(transient).mockResolvedValue({
+        ...settled, aspect: 300 / 500,
+      })
+      try {
+        h.emit('input:rotate', { orientation: 'landscape' })
+        expect(await h.query('small-window')).toMatchObject({ type: 'ui:tree:response', aspect: 300 / 500 })
+        expect(clock.now()).toBe(900)
+        expect(h.readNative.mock.calls.length).toBeGreaterThan(1)
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('returning the last window geometry'))
+      } finally { h.agent.disconnect() }
+    })
+
+    it('returns the last tree when a retry is still in flight at the deadline', async () => {
+      const clock = rotationClock()
+      const tick = clock.sleep.getMockImplementation()!
+      let expire: (() => void) | undefined
+      clock.sleep.mockImplementation((ms, signal) => signal
+        ? new Promise((resolve) => { expire = resolve })
+        : tick(ms))
+      const h = await setup({ treeRotationClock: clock })
+      let finish!: (tree: InteractionTree) => void
+      h.readNative.mockResolvedValueOnce(transient).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+      try {
+        h.emit('input:rotate', { orientation: 'landscape' })
+        const reply = h.query('retry-deadline')
+        await vi.waitFor(() => expect(h.readNative).toHaveBeenCalledTimes(2))
+        expire?.()
+        expect(await reply).toMatchObject({ type: 'ui:tree:response', ...transient })
+      } finally {
+        finish?.(settled)
+        h.agent.disconnect()
+      }
+    })
+
+    it('reads an ordinary tree once without reading the rotation clock or sleeping', async () => {
+      const clock = rotationClock()
+      const now = vi.spyOn(clock, 'now')
+      const h = await setup({ treeRotationClock: clock })
+      try {
+        expect(await h.query('ordinary')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        expect(h.readNative).toHaveBeenCalledTimes(1)
+        expect(now).toHaveBeenCalledTimes(0)
+        expect(clock.sleep).toHaveBeenCalledTimes(0)
       } finally { h.agent.disconnect() }
     })
   })
