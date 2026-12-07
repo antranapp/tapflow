@@ -321,7 +321,7 @@ function describeRejection(failure: ParseFailure, suppressed: number): string | 
 type Inbound<T extends ParsedInbound['type']> = Extract<ParsedInbound, { type: T }>
 
 /** A boot as the boot gate holds it: the frame it will forward and the socket that asked, which any answer goes to. */
-type BootDispatch = { cost: 'cold' | 'warm'; booterClass: BooterClass; expectedBootId?: string }
+type BootDispatch = { cost: 'cold' | 'warm'; booterClass: BooterClass; markerBackedLease?: boolean }
 type HeldBoot = BootDispatch & { ws: WebSocket; msg: Inbound<'device:boot'> }
 
 /** The five inputs an ack answers, and the six it does not. Written as unions of `Inbound<…>` rather
@@ -1990,7 +1990,7 @@ export class RelayServer {
         const session = this.sessions.get(msg.sessionId)
         if (session) {
           this.undoLastBoot(session, msg.requestId)
-          if (boot?.expectedBootId) this.bootProvenance.suspend(session)
+          if (boot?.markerBackedLease) this.bootProvenance.suspend(session)
         }
         if (session?.browserSocket?.readyState === WebSocket.OPEN) {
           // `reason` is the relay's word that the Mac is busy, and clients wait out any frame carrying one. An agent's
@@ -2050,17 +2050,6 @@ export class RelayServer {
         const session = this.sessions.get(msg.sessionId)
         if (!session) break
         const facts = readyFacts(raw)
-        const expected = boot?.expectedBootId
-        if (expected && (facts.cold === false ? facts.bootId !== expected : boot?.cost === 'warm')) {
-          this.undoLastBoot(session, msg.requestId)
-          if (facts.bootId && facts.bootId !== expected) this.bootProvenance.forget(session)
-          else this.bootProvenance.suspend(session)
-          this.gateEvent({ kind: 'boot-error', sessionId: session.id, requestId: msg.requestId })
-          if (session.browserSocket) this.sendTo(session.browserSocket, {
-            type: 'device:boot-error', sessionId: session.id, requestId: msg.requestId, message: 'Could not confirm the leased simulator boot identity',
-          })
-          break
-        }
         if (boot && facts.cold === false && facts.bootId) this.bootProvenance.retireChangedMarker(session, facts.bootId)
         // Anything other than a warm ready: the device came up from off, possibly after something outside tapflow shut
         // it down (Simulator.app, DeviceHub, a crash), and iOS's zombie recovery erases on the way. An agent that does
@@ -2691,7 +2680,7 @@ export class RelayServer {
    * that can no longer go is answered, and the gate is told so the slot it was given is not held for nothing.
    */
   private forwardBoot({ ws, msg, ...dispatch }: HeldBoot): void {
-    const { cost, booterClass, expectedBootId } = dispatch
+    const { cost, booterClass } = dispatch
     const boot = this.dispatchTarget(ws, msg.sessionId)
     if (!boot.ok) {
       this.sendTo(ws, { type: 'device:boot-error', sessionId: msg.sessionId, requestId: msg.requestId, message: boot.message })
@@ -2719,7 +2708,7 @@ export class RelayServer {
     // of one that did (CodeRabbit, #1243).
     boot.session.bootArmed = { requestId: msg.requestId, sent: (msg.payload as Record<string, unknown>)['observed'] === true }
     // The parse product, so a key a viewer appended from devtools is gone before the agent sees it.
-    boot.session.agentSocket.send(JSON.stringify({ ...msg, payload: { ...msg.payload, expectedBootId } }))
+    boot.session.agentSocket.send(JSON.stringify(msg))
   }
 
   private bootKey(sessionId: string, requestId: string): string {
@@ -3118,7 +3107,7 @@ export class RelayServer {
   }
 
   /** `device:boot`, and the boot a lease sends for the device it chose. */
-  private handleBoot(ws: WebSocket, msg: Inbound<'device:boot'>, expectedBootId?: string): void {
+  private handleBoot(ws: WebSocket, msg: Inbound<'device:boot'>, markerBackedLease = false): void {
     const boot = this.dispatchTarget(ws, msg.sessionId)
     if (!boot.ok) {
       this.sendTo(ws, {
@@ -3176,7 +3165,7 @@ export class RelayServer {
       requestId: msg.requestId,
       cost,
       booterClass,
-      message: { ws, msg, cost, booterClass, expectedBootId },
+      message: { ws, msg, cost, booterClass, markerBackedLease },
     })
     const goes = effects.some((fx) => fx.kind === 'deliver' && fx.requestId === msg.requestId)
     const critical = effects.some((fx) => fx.kind === 'refuse' && fx.requestId === msg.requestId && fx.reason === 'host-memory-critical')
@@ -3242,8 +3231,6 @@ export class RelayServer {
       // the lease's boot binds it again.
       const ours = s.deviceStatus === 'booted' && s.lastBoot?.booterClass === 'automated'
       if (s.deviceStatus !== 'shutdown' && !ours) continue
-      // A downgraded agent might still report a boot marker but ignore the check before resetting it.
-      if (ours && s.lastBoot?.bootId && !hasCapability(s.agentCapabilities, 'lease-boot-proof')) continue
       // The boot's own judgement, so the lease cannot disagree with it: one of ours on another tier is restarted onto
       // the one asked for, which is a cold boot like any other and goes through the same checks.
       const pool = ours && classifyBoot(s.deviceStatus, tier, s.deviceServiceTier) === 'warm'
@@ -3274,7 +3261,7 @@ export class RelayServer {
         ...(payload.serviceTier ? { serviceTier: payload.serviceTier } : {}),
         ...(payload.runReset ? { runReset: payload.runReset } : {}),
       },
-    }, session.deviceStatus === 'booted' ? session.lastBoot?.bootId : undefined)
+    }, session.deviceStatus === 'booted' && session.lastBoot?.bootId !== undefined)
   }
 
   /** What the join and the boot would refuse an AI client taking this device for, asked without recording anything.

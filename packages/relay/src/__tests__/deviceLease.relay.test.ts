@@ -47,12 +47,11 @@ describe('the relay leases a device to an automation client', () => {
   }
 
   /** An agent on Mac `agentId`. Devices are shut down unless named in `booted`. */
-  async function agent(agentId: string, deviceIds: string[], opts: { platform?: string; booted?: string[]; unknown?: string[]; memUsedMB?: number; bootId?: string; legacy?: boolean } = {}) {
+  async function agent(agentId: string, deviceIds: string[], opts: { platform?: string; booted?: string[]; unknown?: string[]; memUsedMB?: number; bootId?: string } = {}) {
     const platform = opts.platform ?? 'ios'
     const ws = await open()
     ws.send(JSON.stringify({
       type: 'agent:register', agentId, agentName: `${agentId}-${platform}`, platform,
-      capabilities: opts.legacy ? [] : ['lease-boot-proof'],
       devices: deviceIds.map((id) => ({
         id, name: id, platform, status: opts.unknown?.includes(id) ? 'unknown' : opts.booted?.includes(id) ? 'booted' : 'shutdown', bootId: opts.bootId,
       })),
@@ -127,16 +126,16 @@ describe('the relay leases a device to an automation client', () => {
     expect(await leased(runner, 'restored')).toMatchObject({ sessionId: after.session.get('a'), source: 'pool' })
   })
 
-  it('pins a restored lease to its known marker and refuses a different warm ready', async () => {
+  it('retires restored proof when a warm ready reports a different marker', async () => {
     await start()
     const mac = await restore()
     const runner = await open()
-    const id = 'pinned-warm'
-    lease(runner, id, { platform: 'ios', expectedBootId: anotherBoot })
+    const id = 'warm-changed'
+    lease(runner, id)
     const { sessionId } = await leased(runner, id)
-    expect((await waitForType<DeviceBoot>(mac.ws, 'device:boot')).payload).toMatchObject({ expectedBootId: bootId })
+    expect((await waitForType<DeviceBoot>(mac.ws, 'device:boot')).payload).toMatchObject({ deviceId: 'a' })
     mac.ws.send(JSON.stringify({ type: 'device:ready', sessionId, requestId: id, payload: { deviceId: 'a', cold: false, bootId: anotherBoot } }))
-    expect((await waitForType<{ type: 'device:boot-error'; requestId: string }>(runner, 'device:boot-error')).requestId).toBe(id)
+    expect((await waitForType<DeviceReady>(runner, 'device:ready')).requestId).toBe(id)
     runner.send(JSON.stringify({ type: 'session:leave', sessionId }))
     runner.send(JSON.stringify({ type: 'agents:list' }))
     await waitForType<AgentsListed>(runner, 'agents:listed')
@@ -145,20 +144,11 @@ describe('the relay leases a device to an automation client', () => {
     expect((await refused(runner, 'different-boot')).reason).toBe('all-held')
   })
 
-  it('never hands a marker-backed lease to an agent that cannot check the marker', async () => {
-    await start()
-    await expire(await restore())
-    await agent('mac-1', ['a'], { booted: ['a'], bootId, legacy: true })
-    const runner = await open()
-    lease(runner, 'older-agent')
-    expect((await refused(runner, 'older-agent')).reason).toBe('all-held')
-  })
-
-  it('suspends a marker after a pinned boot error until the agent verifies it again', async () => {
+  it('suspends proof after a marker-backed lease fails until the agent verifies it again', async () => {
     await start()
     const mac = await restore()
     const runner = await open()
-    const id = 'pinned-error'
+    const id = 'marked-boot-error'
     lease(runner, id)
     const { sessionId } = await leased(runner, id)
     await waitForType<DeviceBoot>(mac.ws, 'device:boot')

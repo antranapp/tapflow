@@ -15,7 +15,7 @@ const active = name => {
 describe('simulator release notes', () => {
   it.each([
     ['reserved-simulator-interaction', ['DeviceLease.payload.clientKind', 'interaction:holder']],
-    ['warm-ios-boot-identity', ['bootId', 'expectedBootId', 'lease-boot-proof']],
+    ['warm-ios-boot-identity', ['bootId']],
   ])('names the wire additions for %s in both release notes', (name, fields) => {
     const changeset = active(name)
     if (changeset === undefined) return

@@ -58,6 +58,22 @@ describe('DeviceListWatcher (#1085)', () => {
     watcher.stop()
   })
 
+  it('publishes a boot observation without waiting for the poll or replacing the other devices', async () => {
+    const sent = vi.fn()
+    const booted = { ...A, status: 'booted', bootId: 'first' }
+    let finish!: (devices: DeviceReport[]) => void
+    const watcher = new DeviceListWatcher({ read: () => new Promise(resolve => { finish = resolve }), send: sent })
+    watcher.start([booted, B])
+    try {
+      const stale = watcher.tick()
+      watcher.reportBoot('a', 'unknown', undefined)
+      expect(sent).toHaveBeenCalledExactlyOnceWith([{ ...booted, status: 'unknown', bootId: undefined }, B])
+      finish([booted, B])
+      await stale
+      expect(sent).toHaveBeenCalledTimes(1)
+    } finally { watcher.stop() }
+  })
+
   it('sends nothing while the list is the one registered', async () => {
     const { watcher, sent } = setup([A], [A], [A])
     await watcher.tick()

@@ -1,4 +1,5 @@
 import type { DeviceReport } from '@tapflowio/protocol'
+import type { DeviceStatus } from '../types.js'
 
 /** How often an agent re-reads its device list (#1085). Measured on a MacBook with 95 simulators: `simctl list` costs
  *  0.11–0.23 s and about 0.1 s of CPU, so this is about 0.3% of a core. */
@@ -61,9 +62,17 @@ export class DeviceListWatcher {
   }
 
   /** A ready/shutdown event carries newer evidence than a list read already in flight. */
-  noteBootId(deviceId: string, bootId: string | undefined, status?: 'unknown'): void {
+  noteBootId(deviceId: string, bootId: string | undefined, status?: DeviceStatus): void {
     this.generation++
     this.sent = this.sent.map(device => device.id === deviceId ? { ...device, bootId, status: status ?? device.status } : device)
+  }
+
+  /** Send a failed boot's observation now. The relay treats an omitted device as deregistered. */
+  reportBoot(deviceId: string, status: DeviceStatus, bootId: string | undefined): void {
+    if (this.timer === null || !this.sent.some(device => device.id === deviceId)) return
+    this.missingOnce.delete(deviceId)
+    this.noteBootId(deviceId, bootId, status)
+    this.options.send(this.sent)
   }
 
   /** One read. Public so a test can drive it without waiting out the interval. */
