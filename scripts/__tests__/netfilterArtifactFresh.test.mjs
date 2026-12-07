@@ -140,7 +140,8 @@ describe('the extension version only ever goes up', () => {
   })
 
   const baseline = (() => {
-    for (const ref of ['origin/main', 'main']) {
+    const refs = process.env.NETFILTER_BASE ? [process.env.NETFILTER_BASE] : ['origin/main', 'main']
+    for (const ref of refs) {
       try {
         const raw = execFileSync('git', ['show', `${ref}:${RECORD}`], {
           cwd: REPO, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
@@ -153,7 +154,7 @@ describe('the extension version only ever goes up', () => {
 
   // Named so a skip is legible in the output rather than looking like a pass. CI checks out with
   // `fetch-depth: 0`, so this runs there; a shallow clone is the case that skips.
-  it.skipIf(baseline === null)('is not lower than the one on main', () => {
+  it.skipIf(baseline === null)('is not lower than the base version', () => {
     const now = computeRecord(REPO)
     expect(
       extVersionWentBackwards(baseline.extBundleVersion, now.extBundleVersion),
