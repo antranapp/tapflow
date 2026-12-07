@@ -27,6 +27,24 @@ const build = () => {
 describe('agent-device backend', () => {
   afterEach(async () => { await Promise.allSettled(backends.splice(0).map((backend) => backend.stop())) })
 
+  it.each(['snapshot', 'open'])('starts no operational command after release during %s', async (verb) => {
+    const { backend, run } = build()
+    await backend.start()
+    if (verb === 'snapshot') await backend.bind()
+    let finish!: (result: Awaited<ReturnType<AgentDeviceRunner>>) => void
+    const pending = new Promise<Awaited<ReturnType<AgentDeviceRunner>>>(resolve => { finish = resolve })
+    run.mockImplementationOnce(() => pending)
+    const input = verb === 'snapshot' ? backend.tap({ x: 0.5, y: 0.5 }) : backend.typeText('text')
+    await vi.waitFor(() => expect(run.mock.lastCall?.[0][9]).toBe(verb))
+    const stopped = backend.stop()
+    const released = expect(input).rejects.toThrow('session released')
+    finish(ok(snapshot))
+    await released
+    await stopped
+    const commands = run.mock.calls.map(([args]) => args[9] ?? args[3])
+    expect(commands.slice(commands.lastIndexOf(verb) + 1)).toEqual(['close', 'daemon'])
+  })
+
   it('binds the launched app, converts points and pans with a duration', async () => {
     const { backend, command, run, stateFlags } = build()
     await backend.start()

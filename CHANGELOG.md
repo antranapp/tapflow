@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **MCP runners can lease a device and opt into agent-device on iOS.** The `lease_device` tool reserves and boots a simulator or emulator. A runner token can lease only from the runner pool. Set `TAPFLOW_INTERACTION_IOS=agent-device` on the agent Mac to route MCP input through the agent-device CLI on PATH. Browser sessions use native input, and an unavailable CLI falls back to native input with a log entry. The agent sends typed text through stdin and retires the private daemon and XCTest runner when the holder leaves.
+- **MCP runners can lease a device and opt into agent-device on iOS.** The `lease_device` tool reserves and boots a simulator or emulator. A runner token can lease only from the runner pool. Set `TAPFLOW_INTERACTION_IOS=agent-device` on the agent Mac to route MCP input through the agent-device CLI on PATH. Browser sessions use native input, and an unavailable CLI falls back to native input with a log entry. The agent sends typed text through stdin and retires the private daemon and XCTest runner when the holder leaves. The WebSocket additions are `DeviceLease.payload.clientKind` and `interaction:holder`.
 
 - **iOS MCP UI trees have their own source setting.** Set `TAPFLOW_UI_TREE_IOS=agent-device` to read snapshots through agent-device, or `input` to follow the selected input backend when it supports trees. Native remains the default. An unavailable source falls back to native when binding, and a failed read on a bound source returns an error. When both roles use agent-device, one private session serves them and the agent skips native tree warm-up.
 
@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Runner accounts can re-lease an iOS simulator after its agent reconnects.** The relay can recover the same automated boot after its 15-second reconnect grace. A timed-out boot identity check pauses warm eligibility until the next successful check. A simulator restarted or erased outside tapflow, or taken by a person, stays out of the warm pool.
+- **Runner accounts can re-lease an iOS simulator after its agent reconnects.** The relay can recover the same automated boot after its 15-second reconnect grace. A timed-out boot identity check pauses warm eligibility until the next successful check. A simulator restarted or erased outside tapflow, or taken by a person, stays out of the warm pool. The WebSocket protocol carries `bootId` in device reports and ready replies. A relay can send `expectedBootId` in a lease boot to an agent advertising `lease-boot-proof`.
 - **iOS UI trees settle after a rotation.** An immediate query could carry the new orientation with frames from the animation. The agent waits for the transition on native and agent-device tree reads after a turn and bounds retries for apps with smaller windows.
 
 - **The iOS agent's build-extraction errors reach the English dashboard in English.** A missing `unzip` or `tar`, an archive that fails to extract, and an archive with no `.app` directory used to arrive in Korean; they now say what happened, and the `.app` message is the relay's own wording for the same condition (#1339).

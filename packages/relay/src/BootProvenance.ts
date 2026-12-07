@@ -43,10 +43,29 @@ export class BootProvenance {
     const key = deviceKey(session)
     const last = session.lastBootPending ? session.lastBootPending.prev : session.lastBoot
     const boot = last?.bootId ? last : key ? this.records.get(key) : undefined
+    // The pending cold boot may have no preceding marker. Its own settlement still belongs to this takeover.
+    if (session.lastBootPending && session.lastBoot) session.lastBoot = { ...session.lastBoot, booterClass: 'interactive' }
+    if (session.lastBootExpired) session.lastBootExpired.booterClass = 'interactive'
     if (!boot) return
     this.forget(session)
     if (session.lastBootPending) session.lastBootPending.prev = { booterClass: 'interactive', at: boot.at }
     else session.lastBoot = { booterClass: 'interactive', at: boot.at }
+  }
+
+  suspend(session: Session): void {
+    const key = deviceKey(session)
+    const pending = session.lastBootPending
+    const tracked = (key && this.records.has(key)) || session.lastBoot?.bootId || pending?.prev?.bootId
+    // A warm ready must not put back a marker that the agent could not confirm.
+    if (session.lastBoot?.bootId) session.lastBoot = undefined
+    if (pending?.prev?.bootId) pending.prev = undefined
+    if (tracked && !pending && session.deviceStatus === 'booted') session.deviceStatus = 'unknown'
+  }
+
+  retireChangedMarker(session: Session, bootId: string): void {
+    const key = deviceKey(session)
+    const previous = session.lastBoot?.bootId ?? session.lastBootPending?.prev?.bootId ?? (key ? this.records.get(key)?.bootId : undefined)
+    if (previous && bootId !== previous) this.forget(session)
   }
 
   dropDeregistered(agent: AgentIdentity, devices: ReadonlyMap<string, DeviceReport>): void {
@@ -63,13 +82,11 @@ export class BootProvenance {
     const pending = session.lastBootPending
     const tracked = record || session.lastBoot?.bootId || pending?.prev?.bootId
     if (report.status === 'unknown') {
-      // Suspend the session's proof so a warm ready cannot put it back without a confirming list read.
-      if (session.lastBoot?.bootId) session.lastBoot = undefined
-      if (pending?.prev?.bootId) pending.prev = undefined
-      if (tracked && !pending && session.deviceStatus === 'booted') session.deviceStatus = 'unknown'
+      this.suspend(session)
       return
     }
-    if (tracked && !pending && session.deviceStatus === 'unknown' && (report.status === 'booted' || report.status === 'shutdown')) {
+    // The marker's disappearance can be the only report sent after an out-of-band shutdown.
+    if (tracked && !pending && (report.status === 'shutdown' || (session.deviceStatus === 'unknown' && report.status === 'booted'))) {
       session.deviceStatus = report.status
     }
     const liveBootId = report.status === 'booted' ? report.bootId : undefined

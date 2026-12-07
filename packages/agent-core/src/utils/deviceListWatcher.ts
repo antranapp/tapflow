@@ -61,9 +61,9 @@ export class DeviceListWatcher {
   }
 
   /** A ready/shutdown event carries newer evidence than a list read already in flight. */
-  noteBootId(deviceId: string, bootId: string | undefined): void {
+  noteBootId(deviceId: string, bootId: string | undefined, status?: 'unknown'): void {
     this.generation++
-    this.sent = this.sent.map(device => device.id === deviceId ? { ...device, bootId } : device)
+    this.sent = this.sent.map(device => device.id === deviceId ? { ...device, bootId, status: status ?? device.status } : device)
   }
 
   /** One read. Public so a test can drive it without waiting out the interval. */

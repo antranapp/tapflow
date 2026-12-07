@@ -978,13 +978,16 @@ export class TapflowClient {
           watchUrl = msg['watchUrl']
         }
         // A lease sends the assignment before joining. An addressed join refusal carries no lease request ID.
-        if (msg['type'] === 'error' && lease && msg['sessionId'] === lease['sessionId']) return true
+        if ((msg['type'] === 'error' || msg['type'] === 'session:terminated') && lease && msg['sessionId'] === lease['sessionId']) return true
         if (msg['requestId'] !== requestId) return false
         if (msg['type'] === 'device:leased') lease = msg
         return msg['type'] === 'device:lease-refused' ||
           (lease !== undefined && msg['sessionId'] === lease['sessionId'] &&
             (msg['type'] === 'device:ready' || msg['type'] === 'device:boot-error'))
       }, BOOT_DEADLINE_MS)
+      if (reply['type'] === 'session:terminated' && typeof reply['sessionId'] === 'string') {
+        throw this.failed(reply['sessionId'], `Lease ended for session ${reply['sessionId']}`)
+      }
       if (reply['type'] !== 'device:ready' || !lease) {
         throw new Error(String(reply['message'] ?? 'The leased device did not boot'))
       }

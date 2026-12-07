@@ -321,7 +321,8 @@ function describeRejection(failure: ParseFailure, suppressed: number): string | 
 type Inbound<T extends ParsedInbound['type']> = Extract<ParsedInbound, { type: T }>
 
 /** A boot as the boot gate holds it: the frame it will forward and the socket that asked, which any answer goes to. */
-type HeldBoot = { ws: WebSocket; msg: Inbound<'device:boot'>; cost: 'cold' | 'warm'; booterClass: BooterClass }
+type BootDispatch = { cost: 'cold' | 'warm'; booterClass: BooterClass; expectedBootId?: string }
+type HeldBoot = BootDispatch & { ws: WebSocket; msg: Inbound<'device:boot'> }
 
 /** The five inputs an ack answers, and the six it does not. Written as unions of `Inbound<…>` rather
  *  than as `& { requestId: string }` intersections: the correlator is now declared on the members
@@ -593,7 +594,8 @@ export class RelayServer {
     /** What answers it at a rebind. Not only boots (#1139): a replay's `device:keyboard-set` and `device:run-reset`
      *  are stranded the same way, and the run reset's waiter is minutes long. */
     errorType: PendingErrorType
-    booterClass?: BooterClass
+    boot?: BootDispatch
+    released?: true
   }>()
 
   constructor(private readonly options: { port: number; publicDir?: string; uploadsDir?: string; idleTimeoutMs?: number; wsBackpressureBytes?: number; screenshotTimeoutMs?: number; uiTreeTimeoutMs?: number; trustedProxies?: string[]; corsOrigins?: string[]; tls?: { cert: string; key: string }; agentGraceMs?: number; pendingBootTtlMs?: number; bootGate?: Partial<GateTiming>; evictionGraceMs?: number; tunnel?: TunnelRuntime; tunnelPort?: number; launchDefaults?: LaunchDefaults }) {
@@ -1256,7 +1258,7 @@ export class RelayServer {
     this.gateEvent({ kind: 'session-removed', sessionId })
   }
 
-  private forgetSessionState(sessionId: string): void {
+  private forgetSessionState(sessionId: string, released = false): void {
     this.dropHandlers.delete(sessionId)
     this.dropHandlers.delete(`${sessionId} watchers`)
     this.audioDropHandlers.delete(sessionId)
@@ -1266,13 +1268,16 @@ export class RelayServer {
     this.idrRequesters.delete(sessionId)
     this.networkStateRequesters.get(sessionId)?.dispose()
     this.networkStateRequesters.delete(sessionId)
-    // Tracked boots die with the session too (#885 review). These paths — `session:end`,
-    // `session:leave`, the cross-identity removal — bypass `evictAgentSocket`, so without this
-    // the entry outlives the session it names. Harmless but unbounded: a late correlated reply
-    // still clears via `settleBoot`, and `invalidateBootsFor` sends nothing for a gone session,
-    // so this only bounds the map. Scoped by session, never by socket, so a rebound session's
-    // entry — which lives on under the same id — is untouched.
-    this.forgetEvictedBoots(new Set([sessionId]))
+    // A removed session has no further boot to classify. On leave the session survives, and a boot
+    // already dispatched can still change the simulator. Keep its attribution until reply or expiry.
+    if (released) {
+      for (const [key, pending] of this.pendingBoots) {
+        if (pending.sessionId !== sessionId) continue
+        // The holder is gone, but the boot still needs to settle provenance if the agent answers.
+        if (pending.boot) pending.released = true
+        else this.forgetBoot(key)
+      }
+    } else this.forgetEvictedBoots(new Set([sessionId]))
   }
 
   /**
@@ -1892,7 +1897,7 @@ export class RelayServer {
           // Cleared after, not before: `clearBrowser` reads it to record whose countdown this is.
           this.sessions.clearBrowser(msg.sessionId, resume ? () => this.idleShutdown(msg.sessionId) : undefined)
           if (leaving) leaving.idleResumeOnLeave = false
-          this.forgetSessionState(msg.sessionId)
+          this.forgetSessionState(msg.sessionId, true)
           this.gateEvent({ kind: 'browser-closed', sessionId: msg.sessionId })
           // **A leave is the end, not a blip.** The holder said it is done — a flow run finishing, an MCP
           // `disconnect_device` — so the watch ends. `watch:holder-left` is for a socket that dropped, which
@@ -1979,10 +1984,14 @@ export class RelayServer {
         // A correlated reply answers a tracked boot, whatever else it does — so the entry goes
         // even when nobody is left to forward to. An id-less frame answers no request, so it
         // clears nothing.
+        const boot = this.bootReply(ws, msg.sessionId, msg.requestId)
         this.settleBoot(msg.sessionId, msg.requestId)
         this.gateEvent({ kind: 'boot-error', sessionId: msg.sessionId, requestId: msg.requestId })
         const session = this.sessions.get(msg.sessionId)
-        if (session) this.undoLastBoot(session, msg.requestId)
+        if (session) {
+          this.undoLastBoot(session, msg.requestId)
+          if (boot?.expectedBootId) this.bootProvenance.suspend(session)
+        }
         if (session?.browserSocket?.readyState === WebSocket.OPEN) {
           // `reason` is the relay's word that the Mac is busy, and clients wait out any frame carrying one. An agent's
           // boot failure is a failure, so a `reason` an agent put on it does not reach them.
@@ -2036,12 +2045,23 @@ export class RelayServer {
         // an agent that omits it resolves no session here, exactly as before.
         if (msg.sessionId === undefined) break
         // Correlated only: a replay or an old agent's id-less ready answers no tracked boot.
-        const tracked = msg.requestId ? this.pendingBoots.get(this.bootKey(msg.sessionId, msg.requestId)) : undefined
-        const boot = tracked?.agentSocket === ws && tracked.errorType === 'device:boot-error' ? tracked : undefined
+        const boot = this.bootReply(ws, msg.sessionId, msg.requestId)
         this.settleBoot(msg.sessionId, msg.requestId)
         const session = this.sessions.get(msg.sessionId)
         if (!session) break
         const facts = readyFacts(raw)
+        const expected = boot?.expectedBootId
+        if (expected && (facts.cold === false ? facts.bootId !== expected : boot?.cost === 'warm')) {
+          this.undoLastBoot(session, msg.requestId)
+          if (facts.bootId && facts.bootId !== expected) this.bootProvenance.forget(session)
+          else this.bootProvenance.suspend(session)
+          this.gateEvent({ kind: 'boot-error', sessionId: session.id, requestId: msg.requestId })
+          if (session.browserSocket) this.sendTo(session.browserSocket, {
+            type: 'device:boot-error', sessionId: session.id, requestId: msg.requestId, message: 'Could not confirm the leased simulator boot identity',
+          })
+          break
+        }
+        if (boot && facts.cold === false && facts.bootId) this.bootProvenance.retireChangedMarker(session, facts.bootId)
         // Anything other than a warm ready: the device came up from off, possibly after something outside tapflow shut
         // it down (Simulator.app, DeviceHub, a crash), and iOS's zombie recovery erases on the way. An agent that does
         // not say is counted as cold, which costs a reinstall and nothing worse. Handled before the ready is forwarded,
@@ -2053,7 +2073,7 @@ export class RelayServer {
         if (facts.cold !== false) this.captures.seal(session.id)
         if (facts.serviceTier !== undefined) this.sessions.setDeviceServiceTier(session.id, facts.serviceTier)
         if (boot && facts.cold === true) this.bootProvenance.forget(session)
-        this.settleLastBoot(session, msg.requestId, facts.cold)
+        this.settleLastBoot(session, msg.requestId, facts.cold, boot?.booterClass)
         if (boot?.booterClass === 'automated' && facts.cold === true && facts.bootId
           && (session.owner === null || isAiClientKind(session.holderKind))) {
           this.bootProvenance.remember(session, facts.bootId)
@@ -2670,7 +2690,8 @@ export class RelayServer {
    * have outlived its holder's ownership or its agent, and one path for both keeps the two from drifting. A boot
    * that can no longer go is answered, and the gate is told so the slot it was given is not held for nothing.
    */
-  private forwardBoot({ ws, msg, cost, booterClass }: HeldBoot): void {
+  private forwardBoot({ ws, msg, ...dispatch }: HeldBoot): void {
+    const { cost, booterClass, expectedBootId } = dispatch
     const boot = this.dispatchTarget(ws, msg.sessionId)
     if (!boot.ok) {
       this.sendTo(ws, { type: 'device:boot-error', sessionId: msg.sessionId, requestId: msg.requestId, message: boot.message })
@@ -2685,7 +2706,7 @@ export class RelayServer {
     }
     // Tracked by the socket it actually goes to (#885): a rebind invalidates only the boots
     // tied to the replaced socket, so a boot dispatched after the rebind stays answerable.
-    this.rememberBoot(msg.sessionId, msg.requestId, boot.session.agentSocket, 'device:boot-error', booterClass)
+    this.rememberBoot(msg.sessionId, msg.requestId, boot.session.agentSocket, 'device:boot-error', dispatch)
     this.sessions.noteBootSent(msg.sessionId)
     // `=== 'full-erase'`, never truthy: the dashboard sends `app-only` on every boot, which erases nothing.
     if (msg.payload.resetMode === 'full-erase' || msg.payload.runReset) this.forgetInstall(boot.session, 'The device is being reset')
@@ -2698,7 +2719,7 @@ export class RelayServer {
     // of one that did (CodeRabbit, #1243).
     boot.session.bootArmed = { requestId: msg.requestId, sent: (msg.payload as Record<string, unknown>)['observed'] === true }
     // The parse product, so a key a viewer appended from devtools is gone before the agent sees it.
-    boot.session.agentSocket.send(JSON.stringify(msg))
+    boot.session.agentSocket.send(JSON.stringify({ ...msg, payload: { ...msg.payload, expectedBootId } }))
   }
 
   private bootKey(sessionId: string, requestId: string): string {
@@ -2707,13 +2728,18 @@ export class RelayServer {
 
   /** Record a boot, or another request a rebind strands, against the agent socket it was dispatched to. The door
    *  guarantees both ids. */
-  private rememberBoot(sessionId: string, requestId: string, agentSocket: WebSocket, errorType: PendingErrorType, booterClass?: BooterClass): void {
+  private rememberBoot(sessionId: string, requestId: string, agentSocket: WebSocket, errorType: PendingErrorType, boot?: BootDispatch): void {
     const key = this.bootKey(sessionId, requestId)
     // Replacing, not doubling: a client never reuses a correlator, but forgetting the old timer
     // here is what keeps a replaced entry from firing after its successor was settled.
     this.forgetBoot(key)
     const timer = setTimeout(() => this.forgetBoot(key), this.pendingBootTtlMs)
-    this.pendingBoots.set(key, { sessionId, requestId, agentSocket, timer, errorType, booterClass })
+    this.pendingBoots.set(key, { sessionId, requestId, agentSocket, timer, errorType, boot })
+  }
+
+  private bootReply(ws: WebSocket, sessionId: string, requestId?: string): BootDispatch | undefined {
+    const pending = requestId ? this.pendingBoots.get(this.bootKey(sessionId, requestId)) : undefined
+    return pending?.agentSocket === ws ? pending.boot : undefined
   }
 
   /** The one way an entry leaves: every removal path funnels through here so no timer survives it. */
@@ -2752,7 +2778,7 @@ export class RelayServer {
       // `sendTo` skips a socket that is not OPEN, and a session nobody has joined has no
       // `browserSocket` at all — either way the entry is still gone, so nothing later answers
       // a request nobody holds.
-      if (!session?.browserSocket) continue
+      if (!session?.browserSocket || pending.released) continue
       this.sendTo(session.browserSocket, {
         type: pending.errorType,
         sessionId: pending.sessionId,
@@ -3034,8 +3060,18 @@ export class RelayServer {
     for (const s of current) {
       const report = devices.get(s.deviceId)
       if (report) {
+        const before = s.deviceStatus
         this.sessions.refreshDevice(s.id, report)
         this.bootProvenance.apply(s, report)
+        if (before !== 'shutdown' && s.deviceStatus === 'shutdown') {
+          this.gateEvent({ kind: 'shutdown-done', sessionId: s.id })
+          s.readySent = false
+          s.deviceServiceTier = undefined
+          s.lastBoot = undefined
+          s.lastBootExpired = undefined
+          s.evictingAt = undefined
+          this.forgetInstall(s, 'The device shut down')
+        }
         continue
       }
       this.bootProvenance.forget(s)
@@ -3082,7 +3118,7 @@ export class RelayServer {
   }
 
   /** `device:boot`, and the boot a lease sends for the device it chose. */
-  private handleBoot(ws: WebSocket, msg: Inbound<'device:boot'>): void {
+  private handleBoot(ws: WebSocket, msg: Inbound<'device:boot'>, expectedBootId?: string): void {
     const boot = this.dispatchTarget(ws, msg.sessionId)
     if (!boot.ok) {
       this.sendTo(ws, {
@@ -3140,7 +3176,7 @@ export class RelayServer {
       requestId: msg.requestId,
       cost,
       booterClass,
-      message: { ws, msg, cost, booterClass },
+      message: { ws, msg, cost, booterClass, expectedBootId },
     })
     const goes = effects.some((fx) => fx.kind === 'deliver' && fx.requestId === msg.requestId)
     const critical = effects.some((fx) => fx.kind === 'refuse' && fx.requestId === msg.requestId && fx.reason === 'host-memory-critical')
@@ -3206,6 +3242,8 @@ export class RelayServer {
       // the lease's boot binds it again.
       const ours = s.deviceStatus === 'booted' && s.lastBoot?.booterClass === 'automated'
       if (s.deviceStatus !== 'shutdown' && !ours) continue
+      // A downgraded agent might still report a boot marker but ignore the check before resetting it.
+      if (ours && s.lastBoot?.bootId && !hasCapability(s.agentCapabilities, 'lease-boot-proof')) continue
       // The boot's own judgement, so the lease cannot disagree with it: one of ours on another tier is restarted onto
       // the one asked for, which is a cold boot like any other and goes through the same checks.
       const pool = ours && classifyBoot(s.deviceStatus, tier, s.deviceServiceTier) === 'warm'
@@ -3236,7 +3274,7 @@ export class RelayServer {
         ...(payload.serviceTier ? { serviceTier: payload.serviceTier } : {}),
         ...(payload.runReset ? { runReset: payload.runReset } : {}),
       },
-    })
+    }, session.deviceStatus === 'booted' ? session.lastBoot?.bootId : undefined)
   }
 
   /** What the join and the boot would refuse an AI client taking this device for, asked without recording anything.
@@ -3352,7 +3390,12 @@ export class RelayServer {
         this.sendTo(ws, { type: 'error', sessionId: msg.sessionId, message, reason })
         return
       }
-      if (!isAiClientKind(msg.clientKind)) this.bootProvenance.manualHold(session)
+      if (!isAiClientKind(msg.clientKind)) {
+        this.bootProvenance.manualHold(session)
+        for (const pending of this.pendingBoots.values()) {
+          if (pending.sessionId === session.id && pending.boot) pending.boot.booterClass = 'interactive'
+        }
+      }
       this.captures.noteJoin(msg.sessionId, captureHolder(session))
       // A holder whose socket stopped answering can be replaced by a join before its close is seen, and the close then
       // finds no session to disarm: the newcomer's device must not stay observed for it (pre-PR review).
@@ -3628,14 +3671,14 @@ export class RelayServer {
    * started nothing, so the record goes back; a boot let through warm that had to start the device after all is
    * the holder's.
    */
-  private settleLastBoot(session: Session, requestId: string | undefined, cold: boolean | undefined): void {
+  private settleLastBoot(session: Session, requestId: string | undefined, cold: boolean | undefined, dispatched?: BooterClass): void {
     const pending = session.lastBootPending
     if (pending && pending.requestId === requestId) {
       if (cold === false) session.lastBoot = pending.prev
       session.lastBootPending = undefined
     } else if (cold === true) {
       const expired = session.lastBootExpired?.requestId === requestId ? session.lastBootExpired : undefined
-      const booterClass = expired?.booterClass ?? (isAiClientKind(session.holderKind) ? 'automated' : 'interactive')
+      const booterClass = dispatched ?? expired?.booterClass ?? 'interactive'
       session.lastBoot = { booterClass, at: Date.now() }
       // An earlier boot of this session brought the device up while a newer one is still out: that newer one
       // turning out warm must fall back to this, not to before either.

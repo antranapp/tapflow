@@ -166,7 +166,7 @@ export class AgentDeviceBackend implements InteractionBackend {
     if (!this.stateFlags) return
     const stateFlags = await this.stateFlags
     try {
-      if (this.attemptedOpen || this.prepared) await this.command(['close'])
+      if (this.attemptedOpen || this.prepared) await this.runCommand([...stateFlags, ...this.flags, 'close'], 15_000)
     } finally {
       // close releases the session but keeps its iOS XCTest runner warm. Each backend owns its
       // daemon directory so cleaning it can only retire this holder's runner and claims.
@@ -317,7 +317,10 @@ export class AgentDeviceBackend implements InteractionBackend {
 
   private async command(args: string[], timeout = 15_000, stdin?: string): Promise<Record<string, unknown>> {
     this.stateFlags ??= mkdtemp(join(tmpdir(), 'tapflow-ad-')).then((dir) => ['--state-dir', dir, '--json'] as const)
-    return this.runCommand([...await this.stateFlags, ...this.flags, ...args], timeout, stdin)
+    const stateFlags = await this.stateFlags
+    // The holder can leave during a snapshot, open, or directory creation inside an already queued action.
+    if (this.stopped) throw new AgentDeviceError('agent-device session released', 'channel-unavailable')
+    return this.runCommand([...stateFlags, ...this.flags, ...args], timeout, stdin)
   }
 
   private async runCommand(args: string[], timeout: number, stdin?: string): Promise<Record<string, unknown>> {

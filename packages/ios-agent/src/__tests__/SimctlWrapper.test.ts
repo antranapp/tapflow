@@ -42,6 +42,12 @@ function mockRunner(outputs: Record<string, string> = {}): SimctlRunner {
 }
 
 describe('SimctlWrapper', () => {
+  it('reuses a simulator booted concurrently with a marker-bearing boot', async () => {
+    const runner = mockRunner()
+    vi.mocked(runner.execWithOpts).mockRejectedValueOnce(new Error('Unable to boot device in current state: Booted'))
+    await expect(new SimctlWrapper(runner).boot('a', '2b6e465b-62da-4778-96ef-9c1773720e75')).resolves.toBeUndefined()
+    expect(runner.execWithOpts).toHaveBeenCalledTimes(1)
+  })
   const bootId = 'ea99ad18-2f2e-4d04-844f-47f92f247d2c'
 
   it('passes the marker into the new boot and reads it back asynchronously', async () => {

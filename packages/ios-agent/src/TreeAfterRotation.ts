@@ -49,8 +49,10 @@ export async function readTreeAfterRotation(
       while (!timer.signal.aborted && clock.now() < deadline) {
         await clock.sleep(Math.min(RETRY_MS, deadline - clock.now()))
         if (timer.signal.aborted || clock.now() >= deadline) return false
-        const candidate = await read()
+        // A window can disappear during rotation. The first usable sample still bounds all later retries.
+        const candidate = await read().catch(() => undefined)
         if (timer.signal.aborted) return false
+        if (!candidate) continue
         last = candidate
         if (matches(last)) return true
       }

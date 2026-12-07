@@ -2525,6 +2525,8 @@ export interface DeviceBoot {
    * `device:shutdown` below stays optional for the opposite reason — the relay sends that one itself.
    */
   requestId: string
+  /** To a `lease-boot-proof` agent the relay may add `expectedBootId` to pin a lease to a confirmed live boot.
+   *  That UUID is relay-owned. It is stripped from inbound browser and runner frames. */
   payload: { deviceId: string; resetMode?: 'app-only' | 'full-erase'; acceptH264?: boolean; secureContext?: boolean; serviceTier?: ServiceTier; runReset?: RunResetRequest }
 }
 

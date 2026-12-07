@@ -134,6 +134,19 @@ describe('TapflowClient', () => {
   })
 
   describe('leaseDevice', () => {
+    it('rejects a lease when its assigned session terminates before ready', async () => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', features: ['device-lease'] })
+      const lease = client.leaseDevice('ios')
+      const request = await waitForMessage(relay, 'device:lease')
+      relay.send({ type: 'device:leased', requestId: request['requestId'], sessionId: 'leased', deviceId: 'sim', deviceName: 'Simulator', source: 'boot' })
+      relay.send({ type: 'session:terminated', sessionId: 'unrelated', reason: 'agent-disconnected' })
+      relay.send({ type: 'session:terminated', sessionId: 'leased', reason: 'agent-disconnected' })
+      echoReply(relay, 'agents:list', { type: 'agents:listed' })
+      const outcome = await Promise.race([lease.catch((error: unknown) => error), client.listDevices()])
+      expect(outcome).toBeInstanceOf(Error)
+      expect(String(outcome)).toMatch(/leased.*agent-disconnected/)
+    })
+
     it('waits for the boot reply correlated with the leased simulator and preserves its watch link', async () => {
       echoReply(relay, 'agents:list', { type: 'agents:listed', features: ['device-lease'] })
       const lease = client.leaseDevice('ios')

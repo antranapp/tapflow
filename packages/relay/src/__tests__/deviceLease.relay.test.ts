@@ -47,11 +47,12 @@ describe('the relay leases a device to an automation client', () => {
   }
 
   /** An agent on Mac `agentId`. Devices are shut down unless named in `booted`. */
-  async function agent(agentId: string, deviceIds: string[], opts: { platform?: string; booted?: string[]; unknown?: string[]; memUsedMB?: number; bootId?: string } = {}) {
+  async function agent(agentId: string, deviceIds: string[], opts: { platform?: string; booted?: string[]; unknown?: string[]; memUsedMB?: number; bootId?: string; legacy?: boolean } = {}) {
     const platform = opts.platform ?? 'ios'
     const ws = await open()
     ws.send(JSON.stringify({
       type: 'agent:register', agentId, agentName: `${agentId}-${platform}`, platform,
+      capabilities: opts.legacy ? [] : ['lease-boot-proof'],
       devices: deviceIds.map((id) => ({
         id, name: id, platform, status: opts.unknown?.includes(id) ? 'unknown' : opts.booted?.includes(id) ? 'booted' : 'shutdown', bootId: opts.bootId,
       })),
@@ -124,6 +125,103 @@ describe('the relay leases a device to an automation client', () => {
     const runner = await open()
     lease(runner, 'restored')
     expect(await leased(runner, 'restored')).toMatchObject({ sessionId: after.session.get('a'), source: 'pool' })
+  })
+
+  it('pins a restored lease to its known marker and refuses a different warm ready', async () => {
+    await start()
+    const mac = await restore()
+    const runner = await open()
+    const id = 'pinned-warm'
+    lease(runner, id, { platform: 'ios', expectedBootId: anotherBoot })
+    const { sessionId } = await leased(runner, id)
+    expect((await waitForType<DeviceBoot>(mac.ws, 'device:boot')).payload).toMatchObject({ expectedBootId: bootId })
+    mac.ws.send(JSON.stringify({ type: 'device:ready', sessionId, requestId: id, payload: { deviceId: 'a', cold: false, bootId: anotherBoot } }))
+    expect((await waitForType<{ type: 'device:boot-error'; requestId: string }>(runner, 'device:boot-error')).requestId).toBe(id)
+    runner.send(JSON.stringify({ type: 'session:leave', sessionId }))
+    runner.send(JSON.stringify({ type: 'agents:list' }))
+    await waitForType<AgentsListed>(runner, 'agents:listed')
+    await refresh(mac, 'booted', bootId)
+    lease(runner, 'different-boot')
+    expect((await refused(runner, 'different-boot')).reason).toBe('all-held')
+  })
+
+  it('never hands a marker-backed lease to an agent that cannot check the marker', async () => {
+    await start()
+    await expire(await restore())
+    await agent('mac-1', ['a'], { booted: ['a'], bootId, legacy: true })
+    const runner = await open()
+    lease(runner, 'older-agent')
+    expect((await refused(runner, 'older-agent')).reason).toBe('all-held')
+  })
+
+  it('suspends a marker after a pinned boot error until the agent verifies it again', async () => {
+    await start()
+    const mac = await restore()
+    const runner = await open()
+    const id = 'pinned-error'
+    lease(runner, id)
+    const { sessionId } = await leased(runner, id)
+    await waitForType<DeviceBoot>(mac.ws, 'device:boot')
+    mac.ws.send(JSON.stringify({ type: 'device:boot-error', sessionId, requestId: id, message: 'Could not confirm boot identity' }))
+    await waitForType(runner, 'device:boot-error')
+    runner.send(JSON.stringify({ type: 'session:leave', sessionId }))
+    runner.send(JSON.stringify({ type: 'agents:list' }))
+    await waitForType(runner, 'agents:listed')
+    lease(runner, 'unverified')
+    expect((await refused(runner, 'unverified')).reason).toBe('all-held')
+    await refresh(mac, 'booted', bootId)
+    expect((await runOnce(mac, runner, 'verified', { cold: false, bootId })).source).toBe('pool')
+  })
+
+  it('offers a tracked device as cold after a direct shutdown report', async () => {
+    await start({ settleCapMs: 1, noSampleMs: 1 })
+    const mac = await restore()
+    mac.ws.send(JSON.stringify({ type: 'agent:devices', devices: [{ id: 'a', name: 'a', platform: 'ios', status: 'shutdown' }] }))
+    await waitForType(mac.ws, 'agent:devices-applied')
+    const runner = await open()
+    lease(runner, 'cold-after-shutdown')
+    expect(await leased(runner, 'cold-after-shutdown')).toMatchObject({ deviceId: 'a', source: 'boot' })
+  })
+
+  it.each([false, true])('retires an automated boot taken by a person before ready, previously warm = %s', async warm => {
+    await start()
+    const mac = await agent('mac-1', ['a'])
+    const runner = await open()
+    const person = await open()
+    const requestId = 'started-before-takeover'
+    if (warm) await runOnce(mac, runner, 'previous-legacy-boot')
+    // A direct warm boot can discover the simulator was shut down outside Tapflow.
+    lease(runner, requestId)
+    const { sessionId } = await leased(runner, requestId)
+    await waitForType<DeviceBoot>(mac.ws, 'device:boot')
+    runner.send(JSON.stringify({ type: 'session:leave', sessionId }))
+    runner.send(JSON.stringify({ type: 'agents:list' }))
+    await waitForType<AgentsListed>(runner, 'agents:listed')
+    person.send(JSON.stringify({ type: 'session:start', sessionId, clientKind: 'dashboard' }))
+    await waitForType<SessionJoined>(person, 'session:joined')
+    person.send(JSON.stringify({ type: 'session:leave', sessionId }))
+    person.send(JSON.stringify({ type: 'agents:list' }))
+    await waitForType<AgentsListed>(person, 'agents:listed')
+    if (warm) {
+      // A new automation holder does not make the older boot automated again.
+      runner.send(JSON.stringify({ type: 'session:start', sessionId, clientKind: 'mcp' }))
+      await waitForType<SessionJoined>(runner, 'session:joined')
+    }
+    mac.ws.send(JSON.stringify({ type: 'device:ready', sessionId, requestId, payload: { deviceId: 'a', cold: true, bootId: anotherBoot } }))
+    mac.ws.send(JSON.stringify({ type: 'agent:devices', devices: [{ id: 'a', name: 'a', platform: 'ios', status: 'booted', bootId: anotherBoot }] }))
+    await waitForType(mac.ws, 'agent:devices-applied')
+    expect(sessions().get(sessionId)?.lastBoot?.booterClass).toBe('interactive')
+    if (warm) {
+      runner.send(JSON.stringify({ type: 'session:leave', sessionId }))
+      runner.send(JSON.stringify({ type: 'agents:list' }))
+      await waitForType<AgentsListed>(runner, 'agents:listed')
+    }
+    lease(runner, 'after-takeover')
+    expect((await refused(runner, 'after-takeover')).reason).toBe('all-held')
+    await expire(mac)
+    await agent('mac-1', ['a'], { booted: ['a'], bootId: anotherBoot })
+    lease(runner, 'after-takeover-and-rebind')
+    expect((await refused(runner, 'after-takeover-and-rebind')).reason).toBe('all-held')
   })
 
   async function refresh(mac: { ws: WebSocket }, status: 'unknown' | 'booted', marker?: string) {

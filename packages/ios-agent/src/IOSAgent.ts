@@ -86,7 +86,7 @@ interface TouchWatch {
   /** Gestures in a row the log placed nothing for, once it had spoken. */
   misses: number
 }
-const AGENT_CAPABILITIES: AgentCapability[] = ['clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'launch-env', 'touch-cancel', 'field-value', 'keyboard-reset', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe']
+const AGENT_CAPABILITIES: AgentCapability[] = ['clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'launch-env', 'touch-cancel', 'field-value', 'keyboard-reset', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe', 'lease-boot-proof']
 
 // Human prose for each reason. Not in `@tapflowio/protocol`: that package's main entry must stay
 // runtime-free so it erases under `import type` and never reaches the dashboard bundle — a lookup
@@ -326,6 +326,7 @@ interface DeviceState {
   streamWs: WebSocket | null
   appLogStream: AppLogStream | null
   appLogGeneration: number
+  appLaunchGeneration: number
   /** The app the relay asked to watch (`app:logs:watch`): wanted state, kept while the stream is down (a boot, a
    *  shutdown) and raised again when the device is ready. */
   appLogWatch: { watchId: string; bundleId: string } | null
@@ -883,6 +884,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         streamWs: null,
         appLogStream: null,
         appLogGeneration: 0,
+        appLaunchGeneration: 0,
         appLogWatch: null,
         appLogWatcher: null,
         appLogWatchGeneration: 0,
@@ -1347,7 +1349,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   // `requestId` is a parameter, never a field on `state`: `bootSeq` exists because two boots overlap,
   // and a correlator hoisted onto shared state would answer the first request with the second's id.
   // Optional because the relay's idle timer boots nothing — but every *browser* boot carries one.
-  private async handleDeviceBoot(sessionId: string, deviceId: string, fullErase = false, acceptH264 = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, automated = false, serviceTier?: ServiceTier, runReset?: RunResetRequest, observed = false, touchObservations = false): Promise<void> {
+  private async handleDeviceBoot(sessionId: string, deviceId: string, fullErase = false, acceptH264 = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, automated = false, serviceTier?: ServiceTier, runReset?: RunResetRequest, observed = false, touchObservations = false, expectedBootId?: string): Promise<void> {
     const state = this.deviceStates.get(sessionId)
     // Split, because the two halves are not the same kind of nothing. No open control channel means the
     // answer itself has nowhere to go, so this is the one abandonment that stays silent — and the caller
@@ -1366,6 +1368,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     this.stopAppLogStream(state)
     this.stopAppLogWatcher(state)
     state.bootsInFlight.add(seq)
+    const changedBoot = () => new PlatformError('Could not confirm the leased simulator boot identity')
+    const checkMarker = async (id: string) => {
+      if (await this.simctl.readBootId(deviceId) !== id) throw changedBoot()
+    }
 
     // **The teardown runs inside the try, and that is a fix rather than tidying.** It ran before it, so a
     // throw there rejected this handler into the bare `.catch(logger.error)` at its dispatch site: no
@@ -1391,6 +1397,12 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
 
       const target = devices.find((d) => d.id === deviceId)
       if (!target) throw new PlatformError(`Device not found: ${deviceId}`)
+      if (expectedBootId) {
+        // The last list report can predate an external reboot. Check the live marker before any simctl mutation.
+        if (target.status !== 'booted') throw changedBoot()
+        await checkMarker(expectedBootId)
+        if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+      }
       // A running device on another tier than the run asked for is restarted onto it: the services have to be off
       // from launch, and replaying on whatever the last boot left is what the tier exists to stop.
       const retier = !fullErase && target.status === 'booted' && serviceTier !== undefined && leanSupported(target.osVersion)
@@ -1399,6 +1411,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // (booting, shutting down) is a device paying a boot's cost now.
       const cold = fullErase || retier || target.status !== 'booted'
       const marker = cold && automated && requestId ? randomUUID() : undefined
+      const pinnedMarker = expectedBootId ? marker ?? expectedBootId : undefined
       const bootArgs: [string, ...string[]] = marker ? [deviceId, marker] : [deviceId]
       // A device this boot brings up gets a new helper and fresh readings. One left from before was serving a
       // simulator that is gone — shut down outside tapflow (DeviceHub quitting takes every one), or about to be
@@ -1472,7 +1485,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         } else if (leanSupported(target.osVersion) && !sameServiceTier(this.leanStore.currentTier(deviceId), this.defaultTier())) {
           logger.info(`Service tier: ${target.name} is already running, so ${this.defaultTier().name} applies from its next boot`)
         }
-        await this.bootWithZombieRecovery(deviceId, marker)
+        // Reissuing boot on a pinned warm lease could start and then reset a replacement boot.
+        if (!expectedBootId || retier) await this.bootWithZombieRecovery(deviceId, marker)
       }
 
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
@@ -1488,9 +1502,11 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // twice a second against a device that is now deliberately off — for the rest of the deadline,
       // with nothing left that wants the answer.
       const bootedDevice = await this.simctl.waitUntilBooted(deviceId, { isStale: () => seq !== state.bootSeq })
+      if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
       // Before anything runs on the device: the network arm below starts nothing, and the run installs its app after the
       // ready. Clearing an app now and installing it after leaves a clean container.
-      const runResetReport = runReset ? await this.resetForRun(deviceId, runReset, () => seq !== state.bootSeq) : undefined
+      const runResetReport = runReset ? await this.resetForRun(deviceId, runReset, () => seq !== state.bootSeq, undefined,
+        pinnedMarker ? () => checkMarker(pinnedMarker) : undefined) : undefined
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
       // Arm the network injection while nothing is running on the device yet — dyld reads the
       // environment at process start, so anything launched before this is unhooked for its whole life.
@@ -1601,6 +1617,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       })
       const liveMarker = await this.simctl.readBootId(deviceId)
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+      if (pinnedMarker && liveMarker !== pinnedMarker) throw changedBoot()
       const bootId = !cold || liveMarker === marker ? liveMarker ?? undefined : undefined
       if (cold) this.deviceWatcher.noteBootId(deviceId, bootId)
       this.ownedDevices.add(deviceId)
@@ -1628,6 +1645,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
 
     } catch (e) {
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+      // The relay suspends eligibility on a pinned failure. Publish the next verified result even if unchanged.
+      if (expectedBootId) this.deviceWatcher.noteBootId(deviceId, undefined, 'unknown')
       // `firstLine`, not `e.message`: this reaches a toast, and node's first line is
       // `Command failed: xcrun simctl boot <UDID>`, which says nothing and echoes the udid. That
       // matters more now that the boot is issued unconditionally — a device caught mid `Shutting
@@ -2016,9 +2035,16 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       return
     }
 
-    this.bumpBootSeq(state, 'shut-down')
+    const seq = this.bumpBootSeq(state, 'shut-down')
+    const abandonIfSuperseded = () => {
+      if (seq === state.bootSeq && this.deviceStates.get(sessionId) === state) return false
+      if (requestId) this.sendMsg({ type: 'device:shutdown-error', sessionId, requestId, message: 'Shutdown was superseded by a newer device operation' })
+      return true
+    }
     const releasing = this.releaseInteraction(state)
     if (releasing) await releasing
+    // Backend cleanup and accessibility restoration can both outlast a new holder's boot.
+    if (abandonIfSuperseded()) return
     this.stopAppLogStream(state)
     this.stopAppLogWatcher(state)
     // **Said here as well as in `cleanupDeviceState`, because this path does not go through it.**
@@ -2051,6 +2077,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     await this.appAccessibility.restore(deviceId).catch((e: unknown) => {
       logger.warn('could not restore app accessibility before the shutdown:', (e as Error).message)
     })
+    if (abandonIfSuperseded()) return
     try {
       await this.simctl.shutdown(deviceId)
       this.revertLean(deviceId)
@@ -2095,12 +2122,15 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
    */
   private async resetForRun(
     deviceId: string, request: RunResetRequest, isStale: () => boolean, held?: { sessionId: string; reinstall: string[] },
+    confirmBoot?: () => Promise<void>,
   ): Promise<RunResetReport> {
     // One budget for the wait and the steps: a device whose services never come up spends it waiting, and the steps
     // that would have failed against it are reported failed instead of each running out its own timeout.
     const deadline = Date.now() + RUN_RESET_BUDGET_MS
     const stop = () => isStale() || Date.now() >= deadline
     await this.simctl.waitForBootStatus(deviceId).catch((e: unknown) => logger.warn(`run reset: boot status unknown: ${firstLine(e)}`))
+    // The system-services wait can span a reboot, so a lease checks its marker on the far side of it.
+    if (confirmBoot && !stop()) await confirmBoot()
     const steps: RunResetStep[] = []
     if (request.uninstall.length > 0) {
       steps.push({ item: 'app-uninstall', run: () => resetApps(request.uninstall, (id) => this.simctl.uninstallAppForReset(deviceId, id), stop) })
@@ -2945,10 +2975,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       }
       case 'device:boot': {
         // `external` and `automation` are added by the relay, never by the browser (see `DeviceBoot`).
-        const { deviceId, resetMode, acceptH264, secureContext, external, automation, serviceTier, runReset, observed, touchObservations } = msg.payload as { deviceId: string; resetMode?: string; acceptH264?: boolean; secureContext?: boolean; external?: boolean; automation?: boolean; serviceTier?: ServiceTier; runReset?: RunResetRequest; observed?: boolean; touchObservations?: boolean }
+        const { deviceId, resetMode, acceptH264, secureContext, external, automation, serviceTier, runReset, observed, touchObservations, expectedBootId } = msg.payload as { deviceId: string; resetMode?: string; acceptH264?: boolean; secureContext?: boolean; external?: boolean; automation?: boolean; serviceTier?: ServiceTier; runReset?: RunResetRequest; observed?: boolean; touchObservations?: boolean; expectedBootId?: string }
         const sessionId = msg.sessionId
         // `observed`: Flow Capture records this person. A relay that predates it sends none, and nobody is observed.
-        this.handleDeviceBoot(sessionId, deviceId, resetMode === 'full-erase', acceptH264 === true, { secureContext: !!secureContext, external: !!external }, msg.requestId, automation === true, serviceTier, runReset, observed === true, touchObservations === true)
+        this.handleDeviceBoot(sessionId, deviceId, resetMode === 'full-erase', acceptH264 === true, { secureContext: !!secureContext, external: !!external }, msg.requestId, automation === true, serviceTier, runReset, observed === true, touchObservations === true, expectedBootId)
           .catch((e) => logger.error('handleDeviceBoot failed:', e))
         break
       }
@@ -2978,6 +3008,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
           respond({ type: 'app:install-error', message: 'No booted device' })
           break
         }
+        installState.appLaunchGeneration++
         this.stopAppLogStream(installState)
         const installingHere = this.installing.get(installState.deviceId) ?? new Map<string, number>()
         if (bundleId) {
@@ -3035,14 +3066,29 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         }
         const options = compactLaunchOptions({ arguments: args, env })
         const appLogGeneration = this.stopAppLogStream(launchState)
+        // A log watch can replace the stream while the same launch is still current.
+        const launchGeneration = ++launchState.appLaunchGeneration
+        const bootSeq = launchState.bootSeq
+        const interaction = this.interactions.get(launchState.sessionId)
+        const checkLaunch = () => {
+          if (launchState.appLaunchGeneration !== launchGeneration || launchState.bootSeq !== bootSeq ||
+              this.deviceStates.get(launchState.sessionId) !== launchState || this.interactions.get(launchState.sessionId) !== interaction) {
+            throw new PlatformError('App launch was superseded by a newer device operation')
+          }
+        }
         // The target is named BEFORE the launch, and the order is the whole point: dyld reads the
         // environment when the process starts, so naming it afterwards arms the next launch and leaves
         // this one unhooked while `available` would still say true.
         this.network.target(launchState.deviceId, bundleId)
           .catch((e: unknown) => logger.warn('could not name the network target:', (e as Error).message))
           .then(() => this.observeApp(launchState.deviceId, bundleId))
-          .then(() => this.simctl.launchApp(launchState.deviceId, bundleId, options))
+          .then(() => {
+            checkLaunch()
+            return this.simctl.launchApp(launchState.deviceId, bundleId, options)
+          })
           .then(async (pid) => {
+            // A late simctl reply must not publish the previous holder's target to its replacement.
+            checkLaunch()
             // **After the launch, with the pid it returned.** The network control measures how long a
             // started process has gone without reporting its hooks; opening that window before
             // `simctl launch` had run put the launch itself inside the budget, and left it open when
@@ -3111,8 +3157,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
             }
             // Audio: the whole-sim tap's poll picks up the launched app process within one interval;
             // no per-launch helper needed.
-            await this.interactions.get(launchState.sessionId)?.bind().catch((error: unknown) =>
+            await interaction?.bind().catch((error: unknown) =>
               logger.warn(`Could not bind interaction backend to the app: ${(error as Error).message}`))
+            checkLaunch()
             logger.debug(`interaction app:launch ${launchState.sessionId} ${requestId}`)
             respond(options ? { type: 'app:launch-done', applied: appliedKeys(options) } : { type: 'app:launch-done' })
           })

@@ -838,7 +838,7 @@ describe('IOSAgent', () => {
     const nativeTree: InteractionTree = { elements: [], aspect: 2 }
     const externalTree: InteractionTree = { elements: [], interfaceTurn: 270, aspect: 0.5 }
 
-    async function setup(options: ConstructorParameters<typeof IOSAgent>[0], doctorError?: string) {
+    async function setup(options: ConstructorParameters<typeof IOSAgent>[0], doctorError?: string, simctl = mockSimctl(true)) {
       vi.stubEnv('TAPFLOW_UI_TREE_IOS', undefined)
       const start = vi.spyOn(AgentDeviceBackend.prototype, 'start').mockImplementation(async function (this: AgentDeviceBackend) {
         if (doctorError) throw new Error(doctorError)
@@ -851,7 +851,7 @@ describe('IOSAgent', () => {
       const tap = vi.spyOn(AgentDeviceBackend.prototype, 'tap').mockResolvedValue('delivered')
       const readNative = vi.spyOn(XCUITreeReader.prototype, 'readWithTurn').mockResolvedValue(nativeTree)
       const warmNative = vi.spyOn(XCUITreeReader.prototype, 'warm').mockImplementation(() => {})
-      const agent = new IOSAgent({ interactionBackend: 'native', ...options }, mockSimctl(true))
+      const agent = new IOSAgent({ interactionBackend: 'native', ...options }, simctl)
       await agent.connect(`ws://localhost:${port}`)
       const internals = agent as unknown as {
         deviceStates: Map<string, { loadedChrome: Pick<ChromeData, 'logicalWidth' | 'logicalHeight'> }>
@@ -873,7 +873,7 @@ describe('IOSAgent', () => {
         emit('ui:tree:request', undefined, requestId)
         return reply(requestId)
       }
-      return { agent, emit, query, reply, start, bind, stop, warm, snapshot, tap, readNative, warmNative }
+      return { agent, emit, query, reply, start, bind, stop, warm, snapshot, tap, readNative, warmNative, internals, simctl }
     }
 
     it.each([
@@ -996,6 +996,126 @@ describe('IOSAgent', () => {
         expect(clock.now()).toBe(900)
         expect(h.readNative.mock.calls.length).toBeGreaterThan(1)
         expect(warn).toHaveBeenCalledWith(expect.stringContaining('returning the last window geometry'))
+      } finally { h.agent.disconnect() }
+    })
+
+    it('keeps reading the selected source after a transient rotation retry error', async () => {
+      const h = await setup({ uiTreeSource: 'agent-device', treeRotationClock: rotationClock() })
+      h.snapshot.mockResolvedValueOnce(transient).mockRejectedValueOnce(new Error('window replaced')).mockResolvedValueOnce(settled)
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('input:rotate', { orientation: 'landscape' })
+        expect(await h.query('rotate-retry')).toMatchObject({ type: 'ui:tree:response', ...settled })
+        expect(h.snapshot).toHaveBeenCalledTimes(3)
+        expect(h.readNative).not.toHaveBeenCalled()
+      } finally { h.agent.disconnect() }
+    })
+
+    it('does not let shutdown overtake a newer boot while backend cleanup drains', async () => {
+      const h = await setup({ uiTreeSource: 'agent-device' })
+      let finish!: () => void
+      h.stop.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        await h.query('bound')
+        h.emit('device:shutdown', { deviceId: 'dev-1' }, 'old-shutdown')
+        await vi.waitFor(() => expect(h.stop).toHaveBeenCalledTimes(1))
+        h.emit('interaction:holder', { mcp: false })
+        h.emit('device:boot', { deviceId: 'dev-1' }, 'new-boot')
+        // A new boot may also wait on the old backend. Advance its generation before allowing cleanup to resolve.
+        await vi.waitFor(() => expect(h.simctl.listDevices).toHaveBeenCalledTimes(2))
+        finish()
+        expect(await h.reply('old-shutdown')).toMatchObject({ type: 'device:shutdown-error', message: expect.stringContaining('superseded') })
+        expect(await h.reply('new-boot')).toMatchObject({ type: 'device:ready' })
+        expect(h.simctl.shutdown).not.toHaveBeenCalled()
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it('ignores a late launch from a released holder before publishing or binding its app', async () => {
+      const h = await setup({ interactionBackend: 'agent-device' })
+      let finish!: (pid: number) => void
+      vi.mocked(h.simctl.launchApp).mockReturnValueOnce(new Promise<number>(resolve => { finish = resolve }))
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.old.app' }, 'old-launch')
+        await vi.waitFor(() => expect(h.simctl.launchApp).toHaveBeenCalledWith('dev-1', 'com.old.app', undefined))
+        h.emit('interaction:holder', { mcp: false })
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.new.app' }, 'new-launch')
+        expect(await h.reply('new-launch')).toMatchObject({ type: 'app:launch-done' })
+        finish(1)
+        expect(await h.reply('old-launch')).toMatchObject({ type: 'app:launch-error' })
+        expect(h.internals.lastBundleIds.get('dev-1')).toBe('com.new.app')
+        expect(h.bind).toHaveBeenCalledTimes(1)
+      } finally { finish(1); h.agent.disconnect() }
+    })
+
+    it('rechecks the launch after binding if the holder leaves in the meantime', async () => {
+      const h = await setup({ interactionBackend: 'agent-device' })
+      let finish!: () => void
+      h.bind.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.old.app' }, 'late-bind')
+        await vi.waitFor(() => expect(h.bind).toHaveBeenCalledTimes(1))
+        h.emit('interaction:holder', { mcp: false })
+        finish()
+        expect(await h.reply('late-bind')).toMatchObject({ type: 'app:launch-error' })
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it('does not let shutdown overtake a newer boot while restoring accessibility', async () => {
+      const h = await setup({})
+      const { appAccessibility } = h.agent as unknown as { appAccessibility: { restore(deviceId: string): Promise<void> } }
+      let finish!: () => void
+      const restore = vi.spyOn(appAccessibility, 'restore').mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+      try {
+        h.emit('device:shutdown', { deviceId: 'dev-1' }, 'old-shutdown')
+        await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(1))
+        h.emit('device:boot', { deviceId: 'dev-1' }, 'new-boot')
+        await vi.waitFor(() => expect(h.simctl.listDevices).toHaveBeenCalledTimes(2))
+        finish()
+        expect(await h.reply('old-shutdown')).toMatchObject({ type: 'device:shutdown-error', message: expect.stringContaining('superseded') })
+        expect(await h.reply('new-boot')).toMatchObject({ type: 'device:ready' })
+        expect(h.simctl.shutdown).not.toHaveBeenCalled()
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    function pinnedResetSimctl() {
+      return Object.assign(mockSimctl(true), {
+        waitForBootStatus: vi.fn().mockResolvedValue(undefined),
+        uninstallAppForReset: vi.fn().mockResolvedValue(undefined),
+        resetKeychain: vi.fn().mockResolvedValue(undefined),
+        resetPrivacy: vi.fn().mockResolvedValue(undefined),
+        clearLocation: vi.fn().mockResolvedValue(undefined),
+      })
+    }
+
+    it.each([null, undefined, 'different-marker'])('refuses a pinned lease before reset when the live marker is %s', async marker => {
+      const h = await setup({}, undefined, pinnedResetSimctl())
+      vi.mocked(h.simctl.readBootId).mockResolvedValue(marker)
+      try {
+        h.emit('device:boot', { deviceId: 'dev-1', expectedBootId: '2b6e465b-62da-4778-96ef-9c1773720e75', runReset: { uninstall: ['com.example.app'], clear: [] } }, 'pinned')
+        expect(await h.reply('pinned')).toMatchObject({ type: 'device:boot-error', message: expect.stringContaining('boot identity') })
+        expect(h.simctl.uninstallAppForReset).not.toHaveBeenCalled()
+        expect(h.simctl.boot).not.toHaveBeenCalled()
+      } finally { h.agent.disconnect() }
+    })
+
+    it('checks the marker again after waiting for reset services on a pinned boot', async () => {
+      const h = await setup({}, undefined, pinnedResetSimctl())
+      const expectedBootId = '2b6e465b-62da-4778-96ef-9c1773720e75'
+      vi.mocked(h.simctl.readBootId).mockResolvedValue(expectedBootId)
+      vi.mocked(h.simctl.waitForBootStatus).mockImplementationOnce(async () => {
+        vi.mocked(h.simctl.readBootId).mockResolvedValue(undefined)
+      })
+      try {
+        h.emit('device:boot', { deviceId: 'dev-1', expectedBootId, runReset: { uninstall: ['com.example.app'], clear: [] } }, 'pinned-wait')
+        expect(await h.reply('pinned-wait')).toMatchObject({ type: 'device:boot-error', message: expect.stringContaining('boot identity') })
+        expect(h.simctl.waitUntilBooted).toHaveBeenCalledTimes(1)
+        expect(h.simctl.waitForBootStatus).toHaveBeenCalledTimes(1)
+        expect(h.simctl.uninstallAppForReset).not.toHaveBeenCalled()
+        expect(h.simctl.resetKeychain).not.toHaveBeenCalled()
       } finally { h.agent.disconnect() }
     })
 
@@ -5275,7 +5395,11 @@ describe('IOSAgent', () => {
           expect((await waitForType(browser, `${req}-done`))['requestId']).toBe('con-B')
 
           release!()
-          expect((await waitForType(browser, `${req}-done`))['requestId']).toBe('con-A')
+          // A newer launch supersedes the old target. Its failure must still answer the old request's id.
+          const superseded = req === 'app:launch'
+          const first = await waitForType(browser, `${req}-${superseded ? 'error' : 'done'}`)
+          expect(first['requestId']).toBe('con-A')
+          if (superseded) expect(first['message']).toContain('superseded')
 
           agent.disconnect(); browser.close()
         })
