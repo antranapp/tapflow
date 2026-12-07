@@ -254,9 +254,11 @@ export class SimctlWrapper {
     }
   }
 
-  async readBootId(deviceId: string): Promise<string | undefined> {
+  /** Null means the probe failed. A successful read with no valid marker returns undefined. */
+  async readBootId(deviceId: string): Promise<string | undefined | null> {
     const text = await this.runner.execWithOpts({ timeoutMs: BOOT_ID_TIMEOUT_MS }, 'getenv', deviceId, BOOT_ID_ENV)
-      .catch(() => '')
+      .catch(() => null)
+    if (text === null) return null
     const bootId = text.trim().toLowerCase()
     return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(bootId) ? bootId : undefined
   }

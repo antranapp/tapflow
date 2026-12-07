@@ -12,6 +12,8 @@ export interface DeviceListWatcherOptions {
   send: (devices: DeviceReport[]) => void
   onReadError?: (e: unknown) => void
   intervalMs?: number
+  /** Report changes in whether the device's boot status is known. */
+  watchUnknownStatus?: boolean
 }
 
 /**
@@ -20,7 +22,8 @@ export interface DeviceListWatcherOptions {
  * `'device-updates'`, with the list the register carried as the baseline.
  *
  * What counts as a change is narrower than "different", and each exclusion is a value the relay keeps for itself:
- * - `status` is not compared. The relay tracks boots from `device:ready` and shutdowns.
+ * - The relay tracks boots from `device:ready` and shutdowns. Agents that verify boot identity can opt in
+ *   to reporting a transition through `unknown`, even if neither reading carries a marker.
  * - `serviceTier` is not compared, for the same reason.
  * - A version going from a value to none is not a change. An Android emulator that is not running reports none, and
  *   its version has not changed.
@@ -96,7 +99,7 @@ export class DeviceListWatcher {
       next.push(prev)
     }
 
-    if (!changed(this.sent, next)) return
+    if (!changed(this.sent, next, this.options.watchUnknownStatus ?? false)) return
     // The baseline keeps a version the read no longer carries, so its absence stays a non-change next time too.
     const before = new Map(this.sent.map((d) => [d.id, d]))
     this.sent = next.map((d) => (d.osVersion === undefined && before.get(d.id)?.osVersion !== undefined
@@ -106,13 +109,14 @@ export class DeviceListWatcher {
   }
 }
 
-function changed(sent: DeviceReport[], next: DeviceReport[]): boolean {
+function changed(sent: DeviceReport[], next: DeviceReport[], watchUnknownStatus: boolean): boolean {
   if (sent.length !== next.length) return true
   const before = new Map(sent.map((d) => [d.id, d]))
   return next.some((d) => {
     const prev = before.get(d.id)
     if (!prev) return true
     if (prev.name !== d.name || prev.formFactor !== d.formFactor || prev.bootId !== d.bootId) return true
+    if (watchUnknownStatus && (prev.status === 'unknown') !== (d.status === 'unknown')) return true
     return d.osVersion !== undefined && d.osVersion !== prev.osVersion
   })
 }

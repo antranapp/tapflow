@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Runner accounts can re-lease an iOS simulator after its agent reconnects.** The relay can recover the same automated boot after its 15-second reconnect grace. A simulator restarted or erased outside tapflow, or taken by a person, stays out of the warm pool.
+- **Runner accounts can re-lease an iOS simulator after its agent reconnects.** The relay can recover the same automated boot after its 15-second reconnect grace. A timed-out boot identity check pauses warm eligibility until the next successful check. A simulator restarted or erased outside tapflow, or taken by a person, stays out of the warm pool.
 - **iOS UI trees settle after a rotation.** An immediate query could carry the new orientation with frames from the animation. The agent waits for the transition on native and agent-device tree reads after a turn and bounds retries for apps with smaller windows.
 
 - **The iOS agent's build-extraction errors reach the English dashboard in English.** A missing `unzip` or `tar`, an archive that fails to extract, and an archive with no `.app` directory used to arrive in Korean; they now say what happened, and the `.app` message is the relay's own wording for the same condition (#1339).

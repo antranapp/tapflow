@@ -612,6 +612,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 10_000
     this.deviceWatcher = new DeviceListWatcher({
       read: async () => this.offerDevices(await this.simctl.listDevices(RECONNECT_LIST_TIMEOUT_MS), false),
+      watchUnknownStatus: true,
       send: (devices) => { if (this.ws) this.sendOn(this.ws, { type: 'agent:devices', devices }) },
       onReadError: (e) => logger.debug(`device list re-read failed, trying again later: ${e instanceof Error ? e.message : String(e)}`),
       intervalMs: options.deviceRereadMs,
@@ -840,17 +841,20 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         offered = offered.filter((d) => !this.multiPanelDevices.has(d.id))
       }
     }
-    return Promise.all(offered.map(async (d) => ({
-      id: d.id,
-      name: d.name,
-      platform: d.platform,
-      status: d.status,
-      bootId: await bootMarkers.get(d.id),
-      osVersion: d.osVersion,
-      // A device with more than one panel folds, whatever its product family says (the Duo is an iPhone).
-      formFactor: this.multiPanelDevices.has(d.id) ? 'foldable' : d.typeId ? this.formFactors.get(d.typeId) : undefined,
-      serviceTier: this.reportedTier(d),
-    })))
+    return Promise.all(offered.map(async (d) => {
+      const bootId = await bootMarkers.get(d.id)
+      return {
+        id: d.id,
+        name: d.name,
+        platform: d.platform,
+        status: bootId === null ? 'unknown' : d.status,
+        bootId: bootId ?? undefined,
+        osVersion: d.osVersion,
+        // A device with more than one panel folds, whatever its product family says (the Duo is an iPhone).
+        formFactor: this.multiPanelDevices.has(d.id) ? 'foldable' : d.typeId ? this.formFactors.get(d.typeId) : undefined,
+        serviceTier: this.reportedTier(d),
+      }
+    }))
   }
 
   /** The relay made sessions for devices that appeared and removed the ones for devices that left (#1085). A removed
@@ -1597,7 +1601,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       })
       const liveMarker = await this.simctl.readBootId(deviceId)
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
-      const bootId = !cold || liveMarker === marker ? liveMarker : undefined
+      const bootId = !cold || liveMarker === marker ? liveMarker ?? undefined : undefined
       if (cold) this.deviceWatcher.noteBootId(deviceId, bootId)
       this.ownedDevices.add(deviceId)
       this.sendMsg({ type: 'device:ready', sessionId, requestId, payload: { deviceId, cold, bootId, serviceTier: this.reportedTier(target), ...(runResetReport ? { runReset: runResetReport } : {}) } })

@@ -47,13 +47,13 @@ describe('the relay leases a device to an automation client', () => {
   }
 
   /** An agent on Mac `agentId`. Devices are shut down unless named in `booted`. */
-  async function agent(agentId: string, deviceIds: string[], opts: { platform?: string; booted?: string[]; memUsedMB?: number; bootId?: string } = {}) {
+  async function agent(agentId: string, deviceIds: string[], opts: { platform?: string; booted?: string[]; unknown?: string[]; memUsedMB?: number; bootId?: string } = {}) {
     const platform = opts.platform ?? 'ios'
     const ws = await open()
     ws.send(JSON.stringify({
       type: 'agent:register', agentId, agentName: `${agentId}-${platform}`, platform,
       devices: deviceIds.map((id) => ({
-        id, name: id, platform, status: opts.booted?.includes(id) ? 'booted' : 'shutdown', bootId: opts.bootId,
+        id, name: id, platform, status: opts.unknown?.includes(id) ? 'unknown' : opts.booted?.includes(id) ? 'booted' : 'shutdown', bootId: opts.bootId,
       })),
     }))
     const reply = await waitForType<AgentRegistered>(ws, 'agent:registered')
@@ -124,6 +124,86 @@ describe('the relay leases a device to an automation client', () => {
     const runner = await open()
     lease(runner, 'restored')
     expect(await leased(runner, 'restored')).toMatchObject({ sessionId: after.session.get('a'), source: 'pool' })
+  })
+
+  async function refresh(mac: { ws: WebSocket }, status: 'unknown' | 'booted', marker?: string) {
+    mac.ws.send(JSON.stringify({ type: 'agent:devices', devices: [{ id: 'a', name: 'a', platform: 'ios', status, bootId: marker }] }))
+    await waitForType(mac.ws, 'agent:devices-applied')
+  }
+
+  it.each(['refresh', 'registration'])('keeps proof through an unknown %s and leases after confirmation', async (path) => {
+    await start()
+    const runner = await open()
+    const before = await restore()
+    let current = before
+    if (path === 'registration') {
+      await expire(before)
+      current = await agent('mac-1', ['a'], { unknown: ['a'] })
+    } else {
+      await refresh(current, 'unknown')
+    }
+    lease(runner, 'unconfirmed')
+    expect((await refused(runner, 'unconfirmed')).reason).toBe('all-held')
+    await refresh(current, 'booted', bootId)
+    expect((await runOnce(current, runner, 'confirmed', { cold: false, bootId }))).toMatchObject({
+      sessionId: current.session.get('a'), source: 'pool',
+    })
+  })
+
+  it.each([undefined, anotherBoot])('retires saved proof after successful confirmation of %s', async reported => {
+    await start()
+    const runner = await open()
+    const current = await restore()
+    await refresh(current, 'unknown')
+    await refresh(current, 'booted', bootId)
+    expect((await runOnce(current, runner, 'recovered', { cold: false, bootId })).source).toBe('pool')
+    await refresh(current, 'unknown')
+    await refresh(current, 'booted', reported)
+    await refresh(current, 'booted', bootId)
+    lease(runner, 'no-resurrection')
+    expect((await refused(runner, 'no-resurrection')).reason).toBe('all-held')
+  })
+
+  it('retires suspended proof when a browser takes the device before confirmation', async () => {
+    await start()
+    const before = await restore()
+    await expire(before)
+    const current = await agent('mac-1', ['a'], { unknown: ['a'] })
+    const runner = await open()
+    await refresh(current, 'booted', bootId)
+    expect((await runOnce(current, runner, 'recovered', { cold: false, bootId })).source).toBe('pool')
+    await expire(current)
+    const rejoining = await agent('mac-1', ['a'], { unknown: ['a'] })
+    const sessionId = rejoining.session.get('a')!
+    const person = await open()
+    person.send(JSON.stringify({ type: 'session:start', sessionId, clientKind: 'dashboard' }))
+    await waitForType<SessionJoined>(person, 'session:joined')
+    person.send(JSON.stringify({ type: 'session:leave', sessionId }))
+    person.send(JSON.stringify({ type: 'agents:list' }))
+    await waitForType<AgentsListed>(person, 'agents:listed')
+    await refresh(rejoining, 'booted', bootId)
+    lease(runner, 'manually-taken')
+    expect((await refused(runner, 'manually-taken')).reason).toBe('all-held')
+  })
+
+  it('confirms the boot while an automation holder is still using it', async () => {
+    await start()
+    const current = await restore()
+    const holder = await open()
+    const other = await open()
+    lease(holder, 'hold-through-timeout')
+    const { sessionId } = await leased(holder, 'hold-through-timeout')
+    await waitForType<DeviceBoot>(current.ws, 'device:boot')
+    current.ws.send(JSON.stringify({ type: 'device:ready', sessionId, requestId: 'hold-through-timeout', payload: { deviceId: 'a', cold: false, bootId } }))
+    await waitForType<DeviceReady>(holder, 'device:ready')
+    await refresh(current, 'unknown')
+    await refresh(current, 'booted', bootId)
+    lease(other, 'still-held')
+    expect((await refused(other, 'still-held')).reason).toBe('all-held')
+    holder.send(JSON.stringify({ type: 'session:leave', sessionId }))
+    holder.send(JSON.stringify({ type: 'agents:list' }))
+    await waitForType<AgentsListed>(holder, 'agents:listed')
+    expect((await runOnce(current, other, 'after-release', { cold: false, bootId })).source).toBe('pool')
   })
 
   it.each([anotherBoot, undefined])('refuses a boot whose report changed to %s', async (reported) => {

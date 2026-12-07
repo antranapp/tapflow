@@ -2965,7 +2965,7 @@ export class RelayServer {
     const freshIds = this.sessions.create(ws, fresh, msg.agentName, msg.platform, msg.agentId, msg.capabilities)
     const byDeviceId = new Map(rebound)
     fresh.forEach((d, i) => byDeviceId.set(d.id, freshIds[i]!))
-    this.bootProvenance.reconcile(agent, new Map(devices.map(device => [device.id, device])))
+    this.bootProvenance.dropDeregistered(agent, new Map(devices.map(device => [device.id, device])))
     for (const device of devices) {
       const session = this.sessions.get(byDeviceId.get(device.id)!)
       if (session) this.bootProvenance.apply(session, device)
@@ -3027,7 +3027,7 @@ export class RelayServer {
       return
     }
     const devices = new Map(msg.devices.map((d) => [d.id, d]))
-    this.bootProvenance.reconcile(agent, devices)
+    this.bootProvenance.dropDeregistered(agent, devices)
     const current = this.sessions.getAllByAgentSocket(ws)
     const removed: Array<{ deviceId: string; sessionId: string }> = []
     let kept = 0

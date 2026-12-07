@@ -110,9 +110,13 @@ iOS build format: `.app.zip` **or** `.tar.gz`/`.tgz` (EAS `eas build` simulator 
 - **A warm runner-pool lease can outlive the agent's reconnect grace.** The relay remembers up to 1,024
   automated cold boots per process, keyed by agent machine identity, platform and device. Only a ready
   correlated to a dispatched automated boot can establish a record. The returning agent must report the
-  same live `bootId` for the relay to restore `lastBoot` on a vacant session with no pending boot. A shutdown,
-  deregistration, changed or missing marker, or person taking the device retires the record. Restoring provenance
-  leaves ownership and selection to the existing lease path, which assigns the holder in the same synchronous turn.
+  same live `bootId` for the relay to restore `lastBoot` on a vacant or automation-held session with no pending boot. A shutdown,
+  deregistration, confirmed changed or missing marker, or person taking the device retires the record. When the
+  agent reports `status: 'unknown'`, the relay sets aside the session's proof and keeps the cached record. Only a
+  successful report of the same live marker can recover it. Even if every simulator list reports `Booted`, an
+  out-of-band reboot replaces launchd and loses its marker. The next successful read therefore clears the record.
+  Restoring provenance leaves ownership and selection to the existing lease path, which assigns the holder in
+  the same synchronous turn.
   An older agent still relies on its live session's boot history. Android does not report a marker today. Its
   equivalent live boot identity would be `/proc/sys/kernel/random/boot_id` read within the emulator.
 - **An input the relay cannot dispatch is answered here, with a reason.** The four terminal frames get an

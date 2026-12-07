@@ -70,8 +70,9 @@ Both displayed `Tapflow 한글 QA` in a SwiftUI text field, with type acknowledg
   as `SIMCTL_CHILD_TAPFLOW_BOOT_ID` to `simctl boot`. The environment is applied when CoreSimulator starts
   launchd. Writing the marker after boot would let a concurrent external boot acquire false provenance. The
   marker survives an agent restart and disappears on simulator shutdown and erase. Registration and list
-  refresh read it asynchronously on offered, booted devices, in parallel and with a deadline. A failed read
-  omits the marker. Ready and shutdown invalidate any older list read still in flight.
+  refresh read it asynchronously on offered, booted devices, in parallel and with a deadline. A failed probe reports
+  the existing `unknown` status until a successful read. A successful `getenv` with empty stdout confirms there is
+  no marker. Ready and shutdown invalidate any older list read still in flight.
 - **`device:ready` means the device is up, not that the boot was accepted.** `simctl boot` returns on
   *initiation* and the device reaches `Booted` seconds later — measured 7.6s on an iPhone 17 Pro / iOS 26.5 —
   so `handleDeviceBoot` awaits `SimctlWrapper.waitUntilBooted` before it sends anything (#486). Android has

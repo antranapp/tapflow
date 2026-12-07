@@ -55,12 +55,14 @@ describe('SimctlWrapper', () => {
     expect(runner.execWithOpts).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: expect.any(Number) }), 'getenv', 'a', 'TAPFLOW_BOOT_ID')
   })
 
-  it('does not report a malformed or unreadable marker', async () => {
+  it('distinguishes a missing or malformed marker from a timed-out command', async () => {
     const runner = mockRunner({ getenv: 'malformed' })
     const simctl = new SimctlWrapper(runner)
     await expect(simctl.readBootId('a')).resolves.toBeUndefined()
-    vi.mocked(runner.execWithOpts).mockRejectedValueOnce(new Error('missing'))
+    vi.mocked(runner.execWithOpts).mockResolvedValueOnce('')
     await expect(simctl.readBootId('a')).resolves.toBeUndefined()
+    vi.mocked(runner.execWithOpts).mockRejectedValueOnce(new Error('simctl getenv timed out'))
+    await expect(simctl.readBootId('a')).resolves.toBeNull()
   })
 
   // A multi-panel device (iPhone Duo) is told apart by its type's capabilities.plist, read once per connect

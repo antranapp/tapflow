@@ -23,6 +23,16 @@ function setup(baseline: DeviceReport[], ...reads: Array<DeviceReport[] | Error>
 }
 
 describe('DeviceListWatcher (#1085)', () => {
+  it('reports a return from unknown to booted even when both readings have no boot ID', async () => {
+    const sent = vi.fn()
+    const booted = { ...A, status: 'booted' as const }
+    const watcher = new DeviceListWatcher({ read: async () => [booted], send: sent, watchUnknownStatus: true })
+    watcher.start([{ ...A, status: 'unknown' }])
+    await watcher.tick()
+    expect(sent).toHaveBeenCalledExactlyOnceWith([booted])
+    watcher.stop()
+  })
+
   it('reports a boot marker disappearing, even if the device is still booted', async () => {
     const booted = { ...A, status: 'booted' as const }
     const { watcher, sent } = setup([{ ...booted, bootId: 'first' }], [booted])
