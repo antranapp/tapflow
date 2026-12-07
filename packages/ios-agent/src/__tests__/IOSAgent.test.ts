@@ -859,6 +859,7 @@ describe('IOSAgent', () => {
         sendMsg(msg: { type: string; requestId?: string }): void
         network: SimulatorNetwork
         ownedDevices: Set<string>
+        installBuild(deviceId: string, filePath: string, bundleId?: string): Promise<void>
         ws: WebSocket
       }
       internals.lastBundleIds.set('dev-1', 'com.app')
@@ -1129,6 +1130,84 @@ describe('IOSAgent', () => {
         finish()
         expect(await h.reply('deferred-shutdown')).toMatchObject({ type: 'device:shutdown-error', message: expect.stringContaining('superseded') })
         expect(h.internals.ownedDevices.has('dev-1')).toBe(true)
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it.each([
+      { outcome: 'done', timing: 'after' },
+      { outcome: 'error', timing: 'after' },
+      { outcome: 'done', timing: 'before' },
+    ] as const)('delivers shutdown $outcome when simctl settles $timing the same-session rebind', async ({ outcome, timing }) => {
+      const h = await setup({ reconnectDelays: [0] })
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      let finishShutdown!: () => void
+      vi.mocked(h.simctl.shutdown).mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+        finishShutdown = () => outcome === 'done' ? resolve() : reject(new Error('simulator busy'))
+      }))
+      let finishList: (() => void) | undefined
+      try {
+        await waitForOpen(browser)
+        const sessionId = h.agent.sessionId!
+        browser.send(JSON.stringify({ type: 'session:start', sessionId, clientKind: 'dashboard' }))
+        await waitForType(browser, 'session:joined')
+        browser.send(JSON.stringify({
+          type: 'device:shutdown', sessionId, requestId: 'rebound-shutdown', payload: { deviceId: 'dev-1' },
+        }))
+        await vi.waitFor(() => expect(h.simctl.shutdown).toHaveBeenCalledWith('dev-1'))
+        const oldSocket = h.internals.ws
+        if (timing === 'before') {
+          const devices = await h.simctl.listDevices()
+          vi.mocked(h.simctl.listDevices).mockReturnValueOnce(new Promise(resolve => {
+            finishList = () => resolve(devices)
+          }))
+        }
+        oldSocket.terminate()
+        await waitForType(browser, 'session:agent-away')
+        if (timing === 'before') {
+          finishShutdown()
+          await new Promise<void>(resolve => setImmediate(resolve))
+          finishList?.()
+        }
+        expect(await waitForType(browser, 'session:rebound')).toMatchObject({ sessionId })
+        await vi.waitFor(() => expect(h.internals.ws?.readyState).toBe(WebSocket.OPEN))
+        expect(h.internals.ws).not.toBe(oldSocket)
+        if (timing === 'after') finishShutdown()
+        const reply = await waitForTypeOrNull(browser, `device:shutdown-${outcome}`, 1200)
+        expect(reply).toMatchObject({ sessionId, requestId: 'rebound-shutdown',
+          ...(outcome === 'error' ? { message: expect.stringContaining('simulator busy') } : { payload: { deviceId: 'dev-1' } }),
+        })
+      } finally {
+        finishList?.()
+        finishShutdown()
+        h.agent.disconnect()
+        browser.close()
+      }
+    })
+
+    it('keeps the installed app as the observer target after an older launch write', async () => {
+      const h = await setup({ interactionBackend: 'agent-device' })
+      let finish!: () => void
+      const parked = new Promise<void>(resolve => { finish = resolve })
+      const targets: string[] = []
+      const write = vi.mocked(h.simctl.setSimulatorEnv).mockImplementation(async (_device, key, value) => {
+        if (key !== 'TAPFLOW_OBSERVE_BUNDLE') return
+        if (value === 'com.old.app') await parked
+        targets.push(value)
+      })
+      const install = vi.spyOn(h.internals, 'installBuild').mockResolvedValue()
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.old.app' }, 'old-setup')
+        await vi.waitFor(() => expect(write).toHaveBeenCalledWith('dev-1', 'TAPFLOW_OBSERVE_BUNDLE', 'com.old.app'))
+        h.emit('interaction:holder', { mcp: false })
+        h.emit('app:install', { bundleId: 'com.new.app', filePath: '/test/App.app' }, 'install-next')
+        expect(install).toHaveBeenCalledOnce()
+        await new Promise<void>(resolve => setImmediate(resolve))
+        finish()
+        expect(await h.reply('install-next')).toMatchObject({ type: 'app:install-done' })
+        expect(await h.reply('old-setup')).toMatchObject({ type: 'app:launch-error' })
+        expect(targets).toEqual(['com.old.app', 'com.new.app'])
+        expect(h.internals.lastBundleIds.get('dev-1')).toBe('com.new.app')
       } finally { finish(); h.agent.disconnect() }
     })
 

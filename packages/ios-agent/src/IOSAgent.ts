@@ -9,7 +9,7 @@ import type { BootAbandonReason, ClipboardErrorPayload, Device, DeviceAgent, Dev
 import type { RunResetStep } from '@tapflowio/agent-core/utils'
 import { AgentDeviceError, streamingGestures, type InputOutcome, type InteractionBackend, type InteractionFingers, type StreamingPinch, type StreamingPointer, createLogger, PlatformError, ValidationError, bootAbandonMessage, BOOT_NO_SESSION_STATE, SHUTDOWN_NO_SESSION_STATE, downloadBuild } from '@tapflowio/agent-core'
 import type {
-  AgentControlOutbound, AgentDevicesApplied, DeviceReport, InputErrorReason, ClipboardReplyBody, OpenUrlReplyBody,
+  AgentControlOutbound, AgentDevicesApplied, DeviceReport, DeviceShutdownDone, DeviceShutdownError, InputErrorReason, ClipboardReplyBody, OpenUrlReplyBody,
   AppInstallReplyBody, AppLaunchReplyBody, AppLaunchToAgent, AppLogsUnwatch, AppLogsWatch, LaunchOptions, AppClearStateReplyBody, DeviceKeyboardSetReplyBody, DeviceRunResetReplyBody, FormFactor, ServiceTier, RunResetReport, RunResetRequest, ReachResult, ReachTarget, RelayAgentFeature, TouchLanding,
 } from '@tapflowio/protocol'
 import { appliedKeys, compactLaunchOptions, launchOptionsProblem } from '@tapflowio/protocol/launch'
@@ -305,6 +305,13 @@ const ORIENT_LABELS: Record<DeviceOrientation, GuestOrientation> = {
 }
 
 
+type ShutdownReply = DeviceShutdownDone | DeviceShutdownError
+
+interface PendingShutdown {
+  sessionId: string
+  reply?: ShutdownReply
+}
+
 interface DeviceState {
   sessionId: string
   /** Why each abandoned boot was abandoned, keyed by **the seq it lost**. A single slot would tell the
@@ -415,6 +422,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     ws.send(JSON.stringify(msg))
   }
   private deviceStates = new Map<string, DeviceState>()
+  private readonly pendingShutdowns = new Map<string, PendingShutdown>()
   /**
    * One queue of rotations per device (#910). Each is its own helper process, so two sent back to back
    * can land in either order, and a held ⌘⇧O or the boot reset racing the first press would leave the
@@ -501,7 +509,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   private readonly touchWatch = new Map<string, TouchWatch>()
   /** `capture:observe` changes per device, run in order (L6a). */
   private readonly observeChains = new Map<string, Promise<void>>()
-  private readonly launchSetups = new Map<string, Promise<void>>()
+  private readonly appSetups = new Map<string, Promise<void>>()
   /** Where each recorded touch landed is read from UIKit's dispatch log, one stream per device; null reads nothing. */
   private readonly dispatchLog: (udid: string) => DispatchLog | null
   private readonly touchPollSleep: (ms: number) => Promise<void>
@@ -701,6 +709,12 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
           this.initDeviceStates(
             msg.registeredSessions as Array<{ deviceId: string; sessionId: string }>,
           )
+          for (const [deviceId, shutdown] of this.pendingShutdowns) {
+            const rebound = this.deviceStates.get(shutdown.sessionId)?.deviceId === deviceId
+            if (rebound && !shutdown.reply) continue
+            this.pendingShutdowns.delete(deviceId)
+            if (rebound && shutdown.reply) this.sendMsg(shutdown.reply)
+          }
           ws.on('message', (d) => {
             if (this.ws !== ws) return
             try {
@@ -859,6 +873,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     for (const { sessionId } of removed) {
       const state = this.deviceStates.get(sessionId)
       if (!state) continue
+      if (this.pendingShutdowns.get(state.deviceId)?.sessionId === sessionId) this.pendingShutdowns.delete(state.deviceId)
       this.bumpBootSeq(state, 'shut-down')
       this.cleanupDeviceState(state)
       this.deviceStates.delete(sessionId)
@@ -911,6 +926,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   disconnect(): void {
     this.relayFeatures = []
     this._stopping = true
+    this.pendingShutdowns.clear()
     if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null }
     if (this.resourcesTimer) { clearInterval(this.resourcesTimer); this.resourcesTimer = null }
     this.deviceWatcher.stop()
@@ -1310,6 +1326,15 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
    *  `device:boot-error` as a failure — deliberately, since Android's dead-stream report has no id it could
    *  carry (#426). So sending one for a boot with no correlator would put an error toast on a tester's
    *  screen for a device that is booting normally. */
+  /** Order launch and install setup so an already-started env write cannot overwrite its replacement's target. */
+  private queueAppSetup(deviceId: string, setup: () => Promise<void>): Promise<void> {
+    const next = (this.appSetups.get(deviceId) ?? Promise.resolve()).catch(() => {}).then(setup).finally(() => {
+      if (this.appSetups.get(deviceId) === next) this.appSetups.delete(deviceId)
+    })
+    this.appSetups.set(deviceId, next)
+    return next
+  }
+
   /**
    * Name the app the observer answers for (`TAPFLOW_OBSERVE_BUNDLE`), before it can start: dyld reads the environment
    * at process start. Its own variable, not the network target's, which also opens that control's verdict window
@@ -1357,6 +1382,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       return
     }
 
+    this.pendingShutdowns.delete(deviceId)
     state.acceptH264 = acceptH264
     if (tier) { state.secureContext = tier.secureContext; state.external = tier.external }
     const seq = this.bumpBootSeq(state, 'superseded')
@@ -1999,7 +2025,6 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
 
   private async handleDeviceShutdown(sessionId: string, deviceId: string, requestId?: string): Promise<void> {
     const state = this.deviceStates.get(sessionId)
-    const ws = this.ws
     if (!state) {
       // Answered only when someone asked: nothing was attempted, and the idle timer's id-less shutdown has no
       // waiter to tell. A failure below is answered either way — `requestId` is optional on `device:shutdown`,
@@ -2009,12 +2034,23 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       return
     }
 
-    const seq = this.bumpBootSeq(state, 'shut-down')
+    this.bumpBootSeq(state, 'shut-down')
+    // The relay keeps a shutdown's waiter through a same-session rebind, even though the stream state is rebuilt.
+    // Use the device operation's identity so only a new operation or a retired session supersedes it.
+    const shutdown: PendingShutdown = { sessionId }
+    this.pendingShutdowns.set(deviceId, shutdown)
     const abandonIfSuperseded = () => {
-      if (this.ws !== ws) return true
-      if (seq === state.bootSeq && this.deviceStates.get(sessionId) === state) return false
-      if (requestId) this.sendMsg({ type: 'device:shutdown-error', sessionId, requestId, message: 'Shutdown was superseded by a newer device operation' })
+      if (this.pendingShutdowns.get(deviceId) === shutdown) return false
+      if (requestId && this.deviceStates.get(sessionId)?.deviceId === deviceId) {
+        this.sendMsg({ type: 'device:shutdown-error', sessionId, requestId, message: 'Shutdown was superseded by a newer device operation' })
+      }
       return true
+    }
+    const complete = (reply: ShutdownReply) => {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.pendingShutdowns.delete(deviceId)
+        this.sendMsg(reply)
+      } else shutdown.reply = reply
     }
     const releasing = this.releaseInteraction(state)
     if (releasing) await releasing
@@ -2064,7 +2100,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // driving. `cleanupDeviceState` deliberately does not clear it at all: that path is a relay
       // disconnect, where the device outlives the session and ownership is the thing worth keeping.
       this.ownedDevices.delete(deviceId)
-      this.sendMsg({
+      complete({
         type: 'device:shutdown-done',
         sessionId,
         requestId,
@@ -2077,7 +2113,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // "Already shut down" never reaches here — `SimctlWrapper.shutdown` absorbs it — so this is a device
       // that is still running, with its stream already torn down above. Said, because silence left the
       // caller waiting out its deadline (#455).
-      this.sendMsg({
+      complete({
         type: 'device:shutdown-error',
         sessionId,
         requestId,
@@ -2981,7 +3017,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
           respond({ type: 'app:install-error', message: 'No booted device' })
           break
         }
-        installState.appLaunchGeneration++
+        const generation = ++installState.appLaunchGeneration
+        const bootSeq = installState.bootSeq
+        const interaction = this.interactions.get(sessionId)
+        const device = installState.deviceId
         this.stopAppLogStream(installState)
         const installingHere = this.installing.get(installState.deviceId) ?? new Map<string, number>()
         if (bundleId) {
@@ -3000,10 +3039,12 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
             // A person may open the app from its home-screen icon rather than with Launch (measured, flow-runner
             // AGENTS.md): without this, every tree and field read on it would answer that no app was launched.
             if (bundleId) {
-              this.lastBundleIds.set(installState.deviceId, bundleId)
-              // Named for the observer now, not at Launch, for the same reason: an app opened from its icon is observed
-              // only if it was named before it started.
-              await this.observeApp(installState.deviceId, bundleId)
+              await this.queueAppSetup(device, async () => {
+                if (installState.appLaunchGeneration !== generation || installState.bootSeq !== bootSeq ||
+                    this.deviceStates.get(sessionId) !== installState || this.interactions.get(sessionId) !== interaction) return
+                this.lastBundleIds.set(device, bundleId)
+                await this.observeApp(device, bundleId)
+              })
             }
             respond({ type: 'app:install-done' })
             this.raiseAppLogWatch(installState, true)
@@ -3053,18 +3094,13 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         // environment when the process starts, so naming it afterwards arms the next launch and leaves
         // this one unhooked while `available` would still say true.
         const device = launchState.deviceId
-        // An env write already started by an old holder must finish before its replacement names a target.
-        const setup = (this.launchSetups.get(device) ?? Promise.resolve()).catch(() => {}).then(async () => {
+        this.queueAppSetup(device, async () => {
           checkLaunch()
           await this.network.target(device, bundleId)
             .catch((e: unknown) => logger.warn('could not name the network target:', (e as Error).message))
           checkLaunch()
           await this.observeApp(device, bundleId)
-        }).finally(() => {
-          if (this.launchSetups.get(device) === setup) this.launchSetups.delete(device)
         })
-        this.launchSetups.set(device, setup)
-        setup
           .then(() => {
             checkLaunch()
             return this.simctl.launchApp(launchState.deviceId, bundleId, options)
