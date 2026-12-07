@@ -76,6 +76,13 @@ export function parseAgentDeviceSnapshot(raw: unknown, turn: InterfaceTurn): Int
     const { x, y, width, height } = object(node['rect'])
     if (typeof x !== 'number' || typeof y !== 'number' || typeof width !== 'number' || typeof height !== 'number' ||
       ![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return []
+    const left = Math.max(0, x)
+    const top = Math.max(0, y)
+    const right = Math.min(viewport.width, x + width)
+    const bottom = Math.min(viewport.height, y + height)
+    if (right <= left || bottom <= top) return []
+    const frameX = left / viewport.width
+    const frameY = top / viewport.height
     const type = typeof node['type'] === 'string' ? node['type'] : ''
     const rawRole = type.toLowerCase()
     const role = Object.hasOwn(ROLES, rawRole) ? ROLES[rawRole]! : 'other'
@@ -87,7 +94,11 @@ export function parseAgentDeviceSnapshot(raw: unknown, turn: InterfaceTurn): Int
       role,
       label: secure ? '' : label || value,
       enabled: node['enabled'] !== false,
-      frame: { x: x / viewport.width, y: y / viewport.height, width: width / viewport.width, height: height / viewport.height },
+      frame: {
+        x: frameX, y: frameY,
+        width: Math.min((right - left) / viewport.width, 1 - frameX),
+        height: Math.min((bottom - top) / viewport.height, 1 - frameY),
+      },
       ...(type ? { rawRole: type } : {}),
       ...(typeof node['identifier'] === 'string' ? { identifier: node['identifier'] } : {}),
       ...(placeholder ? { placeholder } : {}),
@@ -97,7 +108,7 @@ export function parseAgentDeviceSnapshot(raw: unknown, turn: InterfaceTurn): Int
       ...(node['selected'] === true ? { selected: true } : {}),
     }]
   })
-  return { elements, aspect: viewport.width / viewport.height, interfaceTurn: viewport.turn }
+  return { elements, aspect: viewport.height / viewport.width, interfaceTurn: viewport.turn }
 }
 
 interface AgentDeviceOptions {
@@ -291,11 +302,8 @@ export class AgentDeviceBackend implements InteractionBackend {
     this.attemptedOpen = true
     this.viewport = undefined
     await this.command(['open', bundleId, '--no-post-gesture-stabilization'], 45_000)
-    this.boundApp = bundleId
     await this.prepare()
-    if (this.commands.has('snapshot')) {
-      this.viewport = readViewport(await this.command(['snapshot']), this.options.turn())
-    }
+    this.boundApp = bundleId
   }
 
   private enqueue<T>(action: () => Promise<T>): Promise<T> {

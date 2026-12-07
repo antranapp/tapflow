@@ -1,6 +1,6 @@
 import {
   AgentDeviceBackend, AgentDeviceError, InteractionRegistry,
-  type InteractionBackend, type InteractionFingers, type InteractionPoint, type InteractionResult, type InteractionTree,
+  type InteractionBackend, type InteractionFingers, type InteractionPoint, type InteractionResult, type UITreeSource,
 } from '@tapflowio/agent-core'
 import type { InterfaceTurn } from '@tapflowio/protocol/screen'
 
@@ -21,15 +21,18 @@ const distance = (a: InteractionPoint, b: InteractionPoint) => Math.hypot(a.x - 
 export class IOSInteraction {
   private gesture?: BufferedGesture
   private readonly registry = new InteractionRegistry<IOSInteractionContext>()
-  private readonly selection: Promise<{ name: string; backend: InteractionBackend }>
+  private readonly inputSelection: Promise<{ name: string; backend: InteractionBackend }>
+  private readonly treeSelection: Promise<AgentDeviceBackend | undefined>
+  private treeBinding?: Promise<UITreeSource | undefined>
   private released = false
 
   constructor(
-    configured: string,
-    context: IOSInteractionContext,
+    inputName: string,
+    treeName: string,
+    private readonly context: IOSInteractionContext,
     afterRelease: Promise<void> | undefined,
     private readonly now: () => number,
-    warn: (message: string) => void,
+    private readonly warn: (message: string) => void,
   ) {
     this.registry.register('native', (ctx) => ctx.native(), { platforms: ['ios'] })
     const create = (ctx: IOSInteractionContext) => new AgentDeviceBackend({
@@ -39,21 +42,40 @@ export class IOSInteraction {
       platforms: ['ios'],
       canRun: (ctx) => !ctx.multipanel(),
     })
-    this.selection = Promise.resolve(afterRelease).then(() =>
-      this.registry.resolve('ios', 'mcp', this.released ? 'native' : configured, context, warn))
+    const resolve = (name: string, report: (message: string) => void) => Promise.resolve(afterRelease).then(() =>
+      this.registry.resolve('ios', 'mcp', this.released ? 'native' : name, context, report))
+    this.inputSelection = resolve(inputName, warn)
+    if (treeName === 'native') {
+      this.treeSelection = Promise.resolve(undefined)
+    } else {
+      const selection = treeName === 'input' || treeName === inputName
+        ? this.inputSelection
+        : resolve(treeName, (message) => warn(`UI tree source: ${message}`))
+      this.treeSelection = selection.then(async ({ backend }) => {
+        if (!(backend instanceof AgentDeviceBackend)) return
+        if (backend.capabilities.has('ui-tree')) return backend
+        await this.fallbackTree(backend, 'backend does not support snapshot')
+      })
+    }
   }
 
   async selected(): Promise<InteractionBackend | undefined> {
-    if (this.released) throw new AgentDeviceError('Interaction session released', 'channel-unavailable')
-    const { name, backend } = await this.selection
-    if (this.released) throw new AgentDeviceError('Interaction session released', 'channel-unavailable')
+    this.checkHeld()
+    const { name, backend } = await this.inputSelection
+    this.checkHeld()
     return name === 'native' ? undefined : backend
   }
 
-  async warm(): Promise<boolean> {
-    const backend = await this.selected()
-    if (backend instanceof AgentDeviceBackend) await backend.warm()
-    return backend !== undefined
+  async usesExternalTree(): Promise<boolean> {
+    const source = await (this.treeBinding ?? this.treeSelection)
+    return source !== undefined && !this.released
+  }
+
+  async warm(): Promise<void> {
+    const backends = new Set([await this.selected(), await (this.treeBinding ?? this.treeSelection)])
+    for (const backend of backends) {
+      if (backend instanceof AgentDeviceBackend) await backend.warm()
+    }
   }
 
   async bind(): Promise<void> {
@@ -62,21 +84,53 @@ export class IOSInteraction {
   }
 
   async invalidateGeometry(): Promise<void> {
-    const backend = await this.selected()
-    if (backend instanceof AgentDeviceBackend) backend.invalidateGeometry()
+    const backends = new Set([await this.selected(), await (this.treeBinding ?? this.treeSelection)])
+    for (const backend of backends) {
+      if (backend instanceof AgentDeviceBackend) backend.invalidateGeometry()
+    }
   }
 
   async stop(): Promise<void> {
     this.released = true
     this.gesture = undefined
-    await (await this.selection).backend.stop()
+    const { backend } = await this.inputSelection
+    const tree = await this.treeSelection
+    await Promise.all([...new Set([backend, tree])].map((source) => source?.stop()))
   }
 
-  queryTree(backend: InteractionBackend): Promise<InteractionTree> {
-    if (!backend.queryUITree || !backend.capabilities.has('ui-tree')) {
-      throw new AgentDeviceError('The interaction backend cannot read a UI tree', 'unsupported')
+  async treeSource(beforeBind: () => void): Promise<UITreeSource | undefined> {
+    this.checkHeld()
+    const backend = await this.treeSelection
+    this.checkHeld()
+    if (!backend) return
+    if (!this.context.bundleId()) {
+      throw new AgentDeviceError('no app launched — launch an app before querying the UI tree', 'channel-unavailable')
     }
-    return backend.queryUITree()
+    const source = await (this.treeBinding ??= this.bindTree(backend, beforeBind))
+    this.checkHeld()
+    return source
+  }
+
+  private async bindTree(backend: AgentDeviceBackend, beforeBind: () => void): Promise<UITreeSource | undefined> {
+    beforeBind()
+    try {
+      await backend.bind()
+      return backend
+    } catch (error) {
+      if (this.released) throw error
+      await this.fallbackTree(backend, error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  private async fallbackTree(backend: AgentDeviceBackend, reason: string): Promise<void> {
+    this.warn(`UI tree source "agent-device" for ios: ${reason}; falling back to native`)
+    if (backend === (await this.inputSelection).backend) return
+    await backend.stop().catch((error: unknown) =>
+      this.warn(`Could not close UI tree source: ${error instanceof Error ? error.message : String(error)}`))
+  }
+
+  private checkHeld(): void {
+    if (this.released) throw new AgentDeviceError('Interaction session released', 'channel-unavailable')
   }
 
   input(backend: InteractionBackend, type: string, payload: unknown): InteractionResult | undefined {

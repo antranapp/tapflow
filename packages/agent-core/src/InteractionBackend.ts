@@ -17,6 +17,10 @@ export interface InteractionTree {
   aspect?: number
 }
 
+export interface UITreeSource {
+  queryUITree(): Promise<InteractionTree>
+}
+
 export interface InteractionFingers {
   f0: InteractionPoint
   f1: InteractionPoint
@@ -35,7 +39,7 @@ export interface StreamingPointer {
   touchCancel(): void
 }
 
-export interface InteractionBackend {
+export interface InteractionBackend extends Partial<UITreeSource> {
   start(): void | Promise<void>
   stop(): void | Promise<void>
   inputState(): 'ready' | 'starting' | 'unavailable'
@@ -46,7 +50,6 @@ export interface InteractionBackend {
   pressButton(name: string, phase?: 'down' | 'up'): InteractionResult
   typeText(text: string): InteractionResult
   pinch?(scale: number, center: InteractionPoint): InteractionResult
-  queryUITree?(): Promise<InteractionTree>
   streaming?: StreamingPointer
   pinchStreaming?: StreamingPinch
 }

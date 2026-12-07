@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentDeviceBackend, agentDevicePoint, parseAgentDeviceSnapshot, type AgentDeviceRunner } from '../utils/agentDevice.js'
 import snapshot from './fixtures/agent-device-ios.json'
+import landscape from './fixtures/agent-device-ios-landscape.json'
+import { toFramePoint } from '@tapflowio/protocol/screen'
 
 const ok = (data: unknown) => ({ stdout: JSON.stringify({ success: true, data }), exitCode: 0 })
 const backends: AgentDeviceBackend[] = []
@@ -83,14 +85,24 @@ describe('agent-device backend', () => {
   it('maps a real snapshot into normalized elements and maps a landscape framebuffer point back to its interface', () => {
     const tree = parseAgentDeviceSnapshot(snapshot, 0)
     expect(tree).toMatchObject({
-      aspect: 402 / 874,
+      aspect: 874 / 402,
       interfaceTurn: 0,
       elements: expect.arrayContaining([
         { role: 'button', rawRole: 'Button', enabled: true, label: 'General', identifier: 'com.apple.settings.general',
-          frame: { x: 20 / 402, y: 330 / 874, width: 362 / 402, height: 44 / 874 } },
+          frame: { x: 20 / 402, y: 330 / 874, width: (382 - 20) / 402, height: 44 / 874 } },
         expect.objectContaining({ role: 'input', label: 'Search', secure: false }),
       ]),
     })
     expect(agentDevicePoint({ x: 0.25, y: 0.75 }, { width: 874, height: 402, turn: 270 })).toEqual([656, 302])
+  })
+
+  it('preserves landscape interface frames and maps their centres to the same points for input', () => {
+    const tree = parseAgentDeviceSnapshot(landscape, 270)
+    expect(tree).toMatchObject({ interfaceTurn: 270, aspect: 402 / 874 })
+    expect(tree.elements.map(({ label }) => label)).toEqual(['Bookmarks', 'Clipped'])
+    const { frame } = tree.elements[0]!
+    const [x, y] = toFramePoint(tree.interfaceTurn, [frame.x + frame.width / 2, frame.y + frame.height / 2])
+    expect(agentDevicePoint({ x, y }, { width: 874, height: 402, turn: 270 })).toEqual([168, 25])
+    expect(tree.elements[1]!.frame).toEqual({ x: 0, y: 390 / 402, width: 40 / 874, height: 1 - 390 / 402 })
   })
 })

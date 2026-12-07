@@ -190,6 +190,7 @@ export function leanSupported(osVersion: string | undefined): boolean {
 export interface IOSAgentOptions {
   /** Backend selected for MCP holders. Defaults to TAPFLOW_INTERACTION_IOS or native. */
   interactionBackend?: string
+  uiTreeSource?: string
 
   /** How often the device list is re-read for a relay that takes updates. Injectable for tests. */
   deviceRereadMs?: number
@@ -500,6 +501,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   private readonly dispatchLog: (udid: string) => DispatchLog | null
   private readonly touchPollSleep: (ms: number) => Promise<void>
   private readonly interactionName: string
+  private readonly uiTreeSource: string
   private readonly mcpInteractionHolders = new Set<string>()
   private readonly interactions = new Map<string, IOSInteraction>()
   private readonly interactionReleases = new Map<string, Promise<void>>()
@@ -585,6 +587,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     this.dispatchLog = options.dispatchLog ?? (process.env.VITEST ? () => null : (udid) => new DispatchLog(udid))
     this.touchPollSleep = options.touchPollSleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
     this.interactionName = options.interactionBackend ?? process.env.TAPFLOW_INTERACTION_IOS ?? 'native'
+    this.uiTreeSource = options.uiTreeSource ?? process.env.TAPFLOW_UI_TREE_IOS ?? 'native'
     this.touchClock = options.touchClock ?? Date.now
     this.appLogStreamDeps = options.appLogStreamDeps ?? (process.env.VITEST ? inertAppLogStreamDeps : defaultAppLogStreamDeps)
     this.appLogWatchDeps = options.appLogWatchDeps ?? (process.env.VITEST ? inertAppLogWatchDeps : defaultAppLogWatchDeps)
@@ -1576,10 +1579,12 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // that device unowned and put the resolvers back to refusing between two live simulators.
       if (this.mcpInteractionHolders.has(sessionId)) this.bindInteraction(state)
       const interaction = this.interactions.get(sessionId)
-      const external = interaction ? await interaction.warm().catch((error: unknown) => {
+      const externalTree = await interaction?.usesExternalTree()
+      if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
+      if (externalTree && this.interactions.get(sessionId) === interaction) this.uiTreeReader.stopIfDevice(deviceId)
+      await interaction?.warm().catch((error: unknown) => {
         logger.warn(`Could not warm interaction backend: ${(error as Error).message}`)
-        return true
-      }) : false
+      })
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
       this.ownedDevices.add(deviceId)
       this.sendMsg({ type: 'device:ready', sessionId, requestId, payload: { deviceId, cold, serviceTier: this.reportedTier(target), ...(runResetReport ? { runReset: runResetReport } : {}) } })
@@ -1591,7 +1596,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       if (this.multiPanelDevices.has(deviceId)) void this.sendPostures(state)
       // An automation client's first selector step would otherwise spend the runner's cold start inside its timeout, and
       // a person Flow Capture records would have their first field read only after it (~12 s measured, #1135).
-      if (warmTree && !external) this.uiTreeReader.warm(deviceId)
+      const readyInteraction = this.interactions.get(sessionId)
+      if (warmTree && (!readyInteraction || (readyInteraction === interaction && !externalTree))) this.uiTreeReader.warm(deviceId)
       else this.uiTreeReader.unkeep(deviceId)
 
       // Sync AppleKeyboards after ready — fire-and-forget so streaming isn't delayed.
@@ -2838,8 +2844,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   }
 
   private bindInteraction(state: DeviceState): void {
-    if (this.interactionName === 'native' || this.interactions.has(state.sessionId)) return
-    const interaction = new IOSInteraction(this.interactionName, {
+    if (this.interactions.has(state.sessionId)) return
+    const interaction = new IOSInteraction(this.interactionName, this.uiTreeSource, {
       deviceId: state.deviceId,
       bundleId: () => this.lastBundleIds.get(state.deviceId),
       turn: () => this.chromeRotation(state.deviceId) ?? 0,
@@ -2874,13 +2880,6 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         return
       }
       if (requestId) logger.debug(`interaction ${this.interactionName} ${type} ${sessionId} ${requestId}`)
-      if (type === 'ui:tree:request') {
-        if (!requestId) return
-        const tree = await interaction.queryTree(backend)
-        if (this.interactions.get(sessionId) !== interaction) return
-        this.sendMsg({ type: 'ui:tree:response', sessionId, requestId, ...tree })
-        return
-      }
       const outcome = await interaction.input(backend, type, msg.payload)
       if (!requestId || outcome === undefined || this.interactions.get(sessionId) !== interaction) return
       if (type === 'input:type') {
@@ -2890,8 +2889,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     } catch (error) {
       if (!requestId || this.interactions.get(sessionId) !== interaction) return
       const message = error instanceof Error ? error.message : String(error)
-      if (type === 'ui:tree:request' || type === 'input:type') {
-        this.sendMsg({ type: type === 'ui:tree:request' ? 'ui:tree:error' : 'input:type-error', sessionId, requestId, message })
+      if (type === 'input:type') {
+        this.sendMsg({ type: 'input:type-error', sessionId, requestId, message })
       } else {
         await this.ackInput(state, error instanceof AgentDeviceError ? error.reason : 'dispatch-failed', requestId, message)
       }
@@ -2899,9 +2898,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   }
 
   private handleRelayMessage(msg: { type: string; sessionId: string; requestId?: string; payload?: unknown }, native = false): void {
-    const routesInput = msg.type === 'ui:tree:request' || /^(input:(touch:|pinch:|key$|button$|type$))/.test(msg.type)
+    const routesInput = /^(input:(touch:|pinch:|key$|button$|type$))/.test(msg.type)
     if (routesInput) {
-      const interaction = native ? undefined : this.interactions.get(msg.sessionId)
+      const interaction = native || this.interactionName === 'native' ? undefined : this.interactions.get(msg.sessionId)
       const state = this.deviceStates.get(msg.sessionId)
       if (interaction && state) {
         void this.dispatchInteraction(interaction, state, msg)
@@ -2912,7 +2911,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     switch (msg.type) {
       case 'interaction:holder': {
         const state = this.deviceStates.get(msg.sessionId)
-        if (!state || this.interactionName === 'native') break
+        if (!state || (this.interactionName === 'native' && this.uiTreeSource === 'native')) break
         const { mcp } = msg.payload as { mcp: boolean }
         if (mcp) {
           this.mcpInteractionHolders.add(msg.sessionId)
@@ -3711,17 +3710,34 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
           this.sendMsg({ type: 'ui:tree:error', sessionId, requestId, message: 'No booted device' })
           break
         }
-        this.nativeInteraction(state).queryUITree()
-          .then(({ elements, interfaceTurn, aspect }) => this.sendMsg({
-            type: 'ui:tree:response', sessionId, requestId, elements,
-            ...(interfaceTurn !== undefined ? { interfaceTurn } : {}), ...(aspect !== undefined ? { aspect } : {}),
-          }))
-          .catch((e: unknown) => {
-            const message = e instanceof Error ? e.message : String(e)
-            this.sendMsg({ type: 'ui:tree:error', sessionId, requestId, message })
-          })
+        void this.answerUITree(state, requestId)
         break
       }
+    }
+  }
+
+  private async answerUITree(state: DeviceState, requestId: string): Promise<void> {
+    const { sessionId, deviceId } = state
+    const mcp = this.mcpInteractionHolders.has(sessionId)
+    const interaction = mcp ? this.interactions.get(sessionId) : undefined
+    const current = () => this.deviceStates.get(sessionId) === state && this.interactions.get(sessionId) === interaction
+    let external = false
+    try {
+      // Shutdown removes the backend before awaiting its cleanup. A read during that gap cannot start a runner.
+      if (mcp && !interaction) throw new PlatformError('No booted device')
+      const source = await interaction?.treeSource(() => this.uiTreeReader.stopIfDevice(deviceId))
+      if (!interaction) await this.interactionReleases.get(deviceId)
+      if (!current()) return
+      external = source !== undefined
+      logger.debug(`UI tree ${external ? 'agent-device' : 'native'} ${sessionId} ${requestId}`)
+      // A bound source's read failure is a query error. Falling back here can attach a second XCTest runner.
+      const tree = await (source ?? this.nativeInteraction(state)).queryUITree()
+      if (current()) this.sendMsg({ type: 'ui:tree:response', sessionId, requestId, ...tree })
+    } catch (error) {
+      if (!current()) return
+      const message = error instanceof Error ? error.message : String(error)
+      if (external) logger.warn(`agent-device UI tree read failed for ${deviceId}: ${message}`)
+      this.sendMsg({ type: 'ui:tree:error', sessionId, requestId, message })
     }
   }
 

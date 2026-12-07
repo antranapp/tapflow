@@ -123,6 +123,7 @@ import { SimctlWrapper } from '../SimctlWrapper'
 import { LeanStore, parseDisabledStore } from '../LeanStore'
 import { labelsFor } from '../serviceTiers'
 import type { ServiceTier } from '@tapflowio/protocol'
+import { AgentDeviceBackend, type InteractionTree } from '@tapflowio/agent-core'
 import { LEAN_LABELS } from '../leanLabels'
 import { TouchHelper } from '../TouchHelper'
 import { XCUITreeReader } from '../XCUITreeReader'
@@ -826,6 +827,119 @@ describe('IOSAgent', () => {
 
       agent.disconnect()
       browser.close()
+    })
+  })
+
+  describe('MCP UI tree sources', () => {
+    afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs() })
+
+    const nativeTree: InteractionTree = { elements: [], aspect: 2 }
+    const externalTree: InteractionTree = { elements: [], interfaceTurn: 270, aspect: 0.5 }
+
+    async function setup(options: { interactionBackend?: string; uiTreeSource?: string }, doctorError?: string) {
+      vi.stubEnv('TAPFLOW_UI_TREE_IOS', undefined)
+      const start = vi.spyOn(AgentDeviceBackend.prototype, 'start').mockImplementation(async function (this: AgentDeviceBackend) {
+        if (doctorError) throw new Error(doctorError)
+        this.capabilities.add('ui-tree')
+      })
+      const bind = vi.spyOn(AgentDeviceBackend.prototype, 'bind').mockResolvedValue()
+      const stop = vi.spyOn(AgentDeviceBackend.prototype, 'stop').mockResolvedValue()
+      const warm = vi.spyOn(AgentDeviceBackend.prototype, 'warm').mockResolvedValue()
+      const snapshot = vi.spyOn(AgentDeviceBackend.prototype, 'queryUITree').mockResolvedValue(externalTree)
+      const tap = vi.spyOn(AgentDeviceBackend.prototype, 'tap').mockResolvedValue('delivered')
+      const readNative = vi.spyOn(XCUITreeReader.prototype, 'readWithTurn').mockResolvedValue(nativeTree)
+      const warmNative = vi.spyOn(XCUITreeReader.prototype, 'warm').mockImplementation(() => {})
+      const agent = new IOSAgent({ interactionBackend: 'native', ...options }, mockSimctl(true))
+      await agent.connect(`ws://localhost:${port}`)
+      const internals = agent as unknown as {
+        lastBundleIds: Map<string, string>
+        handleRelayMessage(msg: { type: string; sessionId: string; requestId?: string; payload?: unknown }): void
+        sendMsg(msg: { type: string; requestId?: string }): void
+      }
+      internals.lastBundleIds.set('dev-1', 'com.app')
+      const sent = vi.spyOn(internals, 'sendMsg')
+      const emit = (type: string, payload?: unknown, requestId?: string) =>
+        internals.handleRelayMessage({ type, sessionId: agent.sessionId!, requestId, payload })
+      const reply = async (requestId: string) => vi.waitFor(() => {
+        const found = sent.mock.calls.find(([msg]) => msg.requestId === requestId && msg.type !== 'device:booting')?.[0]
+        expect(found).toBeDefined()
+        return found
+      })
+      const query = (requestId: string) => {
+        emit('ui:tree:request', undefined, requestId)
+        return reply(requestId)
+      }
+      return { agent, emit, query, reply, start, bind, stop, warm, snapshot, tap, readNative, warmNative }
+    }
+
+    it.each([
+      { interactionBackend: 'agent-device', expected: nativeTree },
+      { interactionBackend: 'agent-device', uiTreeSource: 'input', expected: externalTree },
+      { interactionBackend: 'native', uiTreeSource: 'input', expected: nativeTree },
+      { interactionBackend: 'native', uiTreeSource: 'agent-device', expected: externalTree },
+      { interactionBackend: 'agent-device', uiTreeSource: 'invalid', expected: nativeTree },
+    ])('selects $uiTreeSource with $interactionBackend input', async ({ expected, ...options }) => {
+      const h = await setup(options)
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        expect(await h.query('tree')).toMatchObject({ type: 'ui:tree:response', ...expected })
+      } finally { h.agent.disconnect() }
+    })
+
+    it('routes trees by holder kind and releases the external source for the next reader', async () => {
+      const h = await setup({ uiTreeSource: 'agent-device' })
+      try {
+        expect(await h.query('browser')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        h.emit('interaction:holder', { mcp: true })
+        expect(await h.query('mcp')).toMatchObject({ type: 'ui:tree:response', ...externalTree })
+        h.emit('interaction:holder', { mcp: false })
+        expect(await h.query('next-browser')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        expect(h.start).toHaveBeenCalledTimes(1)
+        expect(h.stop.mock.instances).toEqual(h.snapshot.mock.instances)
+      } finally { h.agent.disconnect() }
+    })
+
+    it.each(['native', 'agent-device'])('serves independent sources with %s input and tears each instance down once', async (interactionBackend) => {
+      const h = await setup({ interactionBackend, uiTreeSource: 'agent-device' })
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('device:boot', { deviceId: 'dev-1', automation: true }, 'boot')
+        expect(await h.reply('boot')).toMatchObject({ type: 'device:ready' })
+        expect(h.warm).toHaveBeenCalledTimes(1)
+        expect(h.warmNative).toHaveBeenCalledTimes(0)
+        expect(await h.query('tree')).toMatchObject({ type: 'ui:tree:response', ...externalTree })
+        h.emit('input:touch:start', { x: 0.3, y: 0.5 })
+        h.emit('input:touch:end', { x: 0.3, y: 0.5 }, 'tap')
+        expect(await h.reply('tap')).toMatchObject({ type: 'input:done' })
+        expect(h.start.mock.instances).toEqual(h.snapshot.mock.instances)
+        expect(h.tap.mock.instances).toEqual(interactionBackend === 'native' ? [] : h.snapshot.mock.instances)
+        h.emit('interaction:holder', { mcp: false })
+        await vi.waitFor(() => expect(h.stop.mock.instances).toEqual(h.snapshot.mock.instances))
+      } finally { h.agent.disconnect() }
+    })
+
+    it.each(['doctor', 'bind'])('falls back to native when %s fails', async (stage) => {
+      const h = await setup({ uiTreeSource: 'agent-device' }, stage === 'doctor' ? 'doctor refused' : undefined)
+      if (stage === 'bind') h.bind.mockRejectedValueOnce(new Error('open refused'))
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        expect(await h.query('first')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        expect(await h.query('second')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        expect(h.stop).toHaveBeenCalledTimes(1)
+      } finally { h.agent.disconnect() }
+    })
+
+    it('answers a bound snapshot error and keeps subsequent reads on the same source', async () => {
+      const h = await setup({ uiTreeSource: 'agent-device' })
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        expect(await h.query('first')).toMatchObject({ type: 'ui:tree:response', ...externalTree })
+        h.snapshot.mockRejectedValueOnce(new Error('snapshot refused'))
+        expect(await h.query('error')).toMatchObject({ type: 'ui:tree:error', message: 'snapshot refused' })
+        expect(await h.query('next')).toMatchObject({ type: 'ui:tree:response', ...externalTree })
+        expect(h.snapshot).toHaveBeenCalledTimes(3)
+        expect(h.readNative).toHaveBeenCalledTimes(0)
+      } finally { h.agent.disconnect() }
     })
   })
 
