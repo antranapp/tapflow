@@ -100,9 +100,13 @@ the latest one was recorded. Records written before the session started do not b
 meanwhile by a concurrent session in another worktree still does.
 Stopping a second time passes.
 
-When starting a **new** task that requires code changes (not when continuing work on an existing branch):
-1. `git checkout main && git pull origin main` — start from the latest main.
-2. `git checkout -b <branch-name>` — work on a new branch, never directly on main.
+This repository is a fork. Use `develop` as the default branch for development and as the base
+for pull requests in the fork. The fork's `main` mirrors `upstream/main` and is reserved for
+upstream syncs. After syncing the fork's `main`, bring those updates into `develop` through a
+pull request.
+
+For a new task that requires code changes, run `git fetch origin develop` and then
+`git switch -c <branch-name> origin/develop`. Continue existing work on its current branch.
 
 ### The PR body follows the repo's template, and `--body` bypasses it
 
