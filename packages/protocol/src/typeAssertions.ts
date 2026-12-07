@@ -17,7 +17,7 @@ import type {
   DeviceShutdownError, GenericError,
   InputButton, InputDone, InputError, InputKey, InputKeyboardToggle, InputPinchEnd, InputPinchMove,
   InputPinchStart, InputRotate, InputTouchCancel, InputTouchEnd, InputTouchMove, InputTouchStart, InputType, InputTypeDone,
-  InputTypeError, KeyboardToggled, OpenUrl, OpenUrlDone, OpenUrlError, RelayOutbound, ScreenshotDone,
+  InputTypeError, InteractionHolder, KeyboardToggled, OpenUrl, OpenUrlDone, OpenUrlError, RelayOutbound, ScreenshotDone,
   ScreenshotError, ScreenshotRequest, SessionAgentAway, SessionChrome, SessionDeviceInfo, SessionEnd,
   SessionJoined, SessionLeave, SessionRebound, SessionStart, SessionTerminated, StreamRegister,
   AgentControlOutbound, StreamToRelay,
@@ -203,6 +203,7 @@ export const _InputTouchStart: InputTouchStart['type'] = 'input:touch:start'
 export const _InputType: InputType['type'] = 'input:type'
 export const _InputTypeDone: InputTypeDone['type'] = 'input:type-done'
 export const _InputTypeError: InputTypeError['type'] = 'input:type-error'
+export const _InteractionHolder: InteractionHolder['type'] = 'interaction:holder'
 export const _KeyboardToggled: KeyboardToggled['type'] = 'keyboard:toggled'
 export const _OpenUrl: OpenUrl['type'] = 'open-url'
 export const _OpenUrlDone: OpenUrlDone['type'] = 'open-url:done'

@@ -192,7 +192,8 @@ describe('protocol message interfaces', () => {
     // run boundary in a watch's stream. 110 with MCP Flow Capture's observation (L6a): `CaptureObserve` (browser →
     // relay → agent), and the relay's `CaptureObserveDone`, `CaptureObserveError` and `CaptureObservation`. 111 with
     // `RunnerRefused`, the relay's answer to a runner-role socket sending what its role does not allow.
-    expect(messages.size).toBe(111)
+    // 112 adds `InteractionHolder`, the relay telling an agent whether the session has an MCP holder.
+    expect(messages.size).toBe(112)
     // `InputKey` predates L1 and has always been named; it must be in here too.
     expect(messages.has('InputKey')).toBe(true)
   })

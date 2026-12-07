@@ -1,4 +1,4 @@
-import type { ClientKind, InputErrorReason, UIElement } from '@tapflowio/protocol'
+import type { ClientKind, InputErrorReason, Point, UIElement } from '@tapflowio/protocol'
 
 export type InputOutcome = 'delivered' | InputErrorReason
 export type InteractionPlatform = 'ios' | 'android'
@@ -6,10 +6,7 @@ export type InteractionCapability = 'pinch' | 'ui-tree'
 export type InteractionResult = InputOutcome | Promise<InputOutcome>
 
 /** A point in the normalized portrait framebuffer. */
-export interface InteractionPoint {
-  x: number
-  y: number
-}
+export type InteractionPoint = Point
 
 export interface InteractionTree {
   elements: UIElement[]

@@ -165,6 +165,19 @@ describe('TapflowClient', () => {
       echoReply(relay, 'device:lease', { type: 'device:lease-refused', message: 'no ios device in the runner pool' })
       await expect(client.leaseDevice('ios')).rejects.toThrow('no ios device in the runner pool')
     })
+
+    it.each([
+      { type: 'device:boot-error', message: 'Simulator did not boot', deviceName: 'Simulator' },
+      { type: 'device:ready', message: 'Invalid device lease response', deviceName: undefined },
+    ])('reports the assigned session cause when a lease fails after $type', async ({ type, message, deviceName }) => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', features: ['device-lease'] })
+      const lease = client.leaseDevice('ios')
+      const requestId = (await waitForMessage(relay, 'device:lease'))['requestId']
+      relay.send({ type: 'device:leased', requestId, sessionId: 'leased', deviceId: 'sim', deviceName, source: 'boot' })
+      relay.send({ type: 'session:agent-away', sessionId: 'leased' })
+      relay.send({ type, requestId, sessionId: 'leased', ...(type === 'device:boot-error' ? { message } : {}) })
+      await expect(lease).rejects.toThrow(`${message} — the agent's connection to the relay went away`)
+    })
   })
 
   describe('connectDevice', () => {
