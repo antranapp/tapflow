@@ -17,6 +17,8 @@ The sole contract that platform implementations (ios-agent, android-agent) depen
 
 ## HOW
 
+- `InteractionBackend` is the input contract inside an agent. Gestures take normalized portrait framebuffer coordinates and return the existing ack reason. Native streaming owns contact and cancellation, while gesture-only adapters receive completed gestures. Registry selection uses the relay-owned holder kind so browsers and flow-runner sessions retain native input.
+
 - The interface contains only platform-neutral methods every platform can implement — see `DeviceAgent` in `src/` for the current list.
 - `queryUITree` returns the unified `UIElement[]` schema (`role`/`label`/`identifier`/`placeholder`/`frame`/`enabled`/`rawRole`); frames are normalized 0-1 in the same coordinate space the touch path consumes. Platform backends (uiautomator, AXUIElement, …) map into this schema on the agent side — relay and mcp-server are pass-through.
 - `AgentRegistry`: platforms self-register via `register(platform, AgentClass, opts?)` (with a `connect` hook and optional `canRun` gate); the CLI drives them through `available()` / `connect(platform, relayUrl, opts)`. `connect`'s `AgentConnectOpts` carries `deviceFilter`, an optional `token` (opaque credential the agent forwards to a remote relay as `Authorization: Bearer`) and `lean` (`agent.lean` in the config; a platform with no lean technique ignores it).

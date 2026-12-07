@@ -1239,7 +1239,10 @@ export class RelayServer {
   /** A session is gone for good: from the manager, from the per-session state, and from the boot gate. */
   private removeSession(sessionId: string): void {
     const removing = this.sessions.get(sessionId)
-    if (removing) this.disarmObserve(removing)
+    if (removing) {
+      this.disarmObserve(removing)
+      this.syncInteractionHolder(removing, false)
+    }
     // Here and not in `forgetSessionState`, which `session:leave` also runs: an MCP client that borrowed the device and
     // leaves must not take the person's capture with it (a borrow has sealed it already, at the join).
     this.captures.seal(sessionId)
@@ -1643,6 +1646,7 @@ export class RelayServer {
       // stray timer per relay before this loop and is one per held session after it.
       if (this.stopping) return
       for (const held of this.sessions.getByBrowserSocket(ws)) {
+        this.syncInteractionHolder(held, false)
         this.disarmObserve(held)
         this.sessions.clearBrowser(held.id, () => this.idleShutdown(held.id))
         // Spent, as on a leave: the countdown just started is the one it would have handed back.
@@ -1875,7 +1879,10 @@ export class RelayServer {
           // An automation client that stopped a person's idle countdown by joining starts it again by leaving;
           // otherwise a leave keeps the device up, as it always has (a CI job reuses the device it left).
           const resume = leaving?.idleResumeOnLeave === true
-          if (leaving) this.disarmObserve(leaving)
+          if (leaving) {
+            this.syncInteractionHolder(leaving, false)
+            this.disarmObserve(leaving)
+          }
           // Cleared after, not before: `clearBrowser` reads it to record whose countdown this is.
           this.sessions.clearBrowser(msg.sessionId, resume ? () => this.idleShutdown(msg.sessionId) : undefined)
           if (leaving) leaving.idleResumeOnLeave = false
@@ -2041,6 +2048,7 @@ export class RelayServer {
         this.sessions.updateDeviceStatus(session.id, 'booted')
         this.sessions.setReadySent(session.id, true)
         // Again on every ready: an agent that restarted has lost the watch, and one that did not changes nothing.
+        this.syncInteractionHolder(session, true)
         this.syncAppLogWatch(session, { resend: true })
         // A boot sets observation by what it was sent, after any `capture:observe` that reached the agent while it ran: an
         // `off` from a holder that left mid-boot, an `on` sent after the boot. Put right once, to the last of those (pre-PR
@@ -2957,6 +2965,7 @@ export class RelayServer {
         this.sendTo(ws, { type: 'capture:observe', sessionId, requestId: randomUUID(), payload: { on: true } })
       }
       if (s?.browserSocket) {
+        this.syncInteractionHolder(s, true)
         this.sendTo(s.browserSocket, { type: 'session:rebound', sessionId, capabilities: msg.capabilities ?? [] })
       }
       this.tellWatchers(sessionId, { type: 'session:rebound', sessionId, capabilities: msg.capabilities ?? [] })
@@ -3190,7 +3199,7 @@ export class RelayServer {
       type: 'device:leased', requestId, sessionId: session.id, deviceId: session.deviceId, deviceName: session.deviceName,
       platform, source: candidates.find((c) => c.sessionId === session.id)!.pool ? 'pool' : 'boot',
     })
-    this.handleSessionStart(ws, { type: 'session:start', sessionId: session.id, clientKind: 'flow-runner', ...(payload.stream === false ? { stream: false } : {}) })
+    this.handleSessionStart(ws, { type: 'session:start', sessionId: session.id, clientKind: payload.clientKind ?? 'flow-runner', ...(payload.stream === false ? { stream: false } : {}) })
     // The checks above are the join's own, so this holds; if it ever does not, the join has answered the client.
     if (!this.ownsSession(ws, session)) return
     this.handleBoot(ws, {
@@ -3298,6 +3307,8 @@ export class RelayServer {
         return
       }
     }
+    const replacesMcpHolder = session.holderKind === 'mcp' &&
+      (session.browserSocket !== ws || msg.clientKind !== 'mcp')
     try {
       const joined = this.sessions.join(
         msg.sessionId, ws, this.ownerRecord(ws), (h) => this.isAlive(h),
@@ -3343,6 +3354,9 @@ export class RelayServer {
       type: 'session:joined', sessionId: msg.sessionId, capabilities: session.agentCapabilities ?? [],
       ...(isAiClientKind(msg.clientKind) ? this.watchUrlField(msg.sessionId) : {}),
     })
+    // A new holder can win before the old socket's close handler runs.
+    if (replacesMcpHolder) this.syncInteractionHolder(session, false, true)
+    this.syncInteractionHolder(session, true)
     // Who holds it decides whether the app is watched at all (`syncAppLogWatch`).
     this.syncAppLogWatch(session)
     if (agentAway) {
@@ -4494,6 +4508,13 @@ export class RelayServer {
     if (!session || session.agentSocket !== ws) return
     this.captures.recordLanded(session.id, captureHolder(session), msg.requestId, msg.landed)
     this.passObservation(session, msg.requestId, { landed: msg.landed })
+  }
+
+  private syncInteractionHolder(session: Session, holding: boolean, replacingMcp = false): void {
+    if ((!replacingMcp && session.holderKind !== 'mcp') || session.agentSocket.readyState !== WebSocket.OPEN) return
+    this.sendTo(session.agentSocket, {
+      type: 'interaction:holder', sessionId: session.id, payload: { mcp: holding },
+    })
   }
 
   /** Whether the session's holder is the MCP client that armed observation (L6a). */

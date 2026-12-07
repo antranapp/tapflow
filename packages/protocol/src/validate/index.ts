@@ -191,6 +191,7 @@ const BROWSER_INBOUND = {
     type: z.literal('device:lease'),
     requestId,
     payload: z.object({
+      clientKind: z.literal('mcp').optional().catch(undefined),
       platform: z.enum(['ios', 'android']).optional().catch(undefined),
       buildId: z.number().int().positive().optional().catch(undefined),
       serviceTier: serviceTier.optional().catch(undefined),

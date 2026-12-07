@@ -953,6 +953,53 @@ export class TapflowClient {
     return (msg['sessions'] as AgentSession[]) ?? []
   }
 
+  get usesRunnerAccount(): boolean {
+    return this.connectedWith?.startsWith('tflw_run_') === true
+  }
+
+  async leaseDevice(platform: 'ios' | 'android'): Promise<{
+    sessionId: string
+    deviceId: string
+    deviceName: string
+    source: 'pool' | 'boot'
+    watchUrl: string
+  }> {
+    if (!(await this.relayFeatures()).includes('device-lease')) {
+      throw new Error('This relay does not support device leasing')
+    }
+    const requestId = randomUUID()
+    const socketChanged = this.socketWatch()
+    let lease: RelayMsg | undefined
+    let watchUrl: unknown
+    this.send({ type: 'device:lease', requestId, payload: { platform, clientKind: 'mcp', stream: false } })
+    try {
+      const reply = await this.waitFor((msg) => {
+        if (msg['type'] === 'session:joined' && lease && msg['sessionId'] === lease['sessionId']) {
+          watchUrl = msg['watchUrl']
+        }
+        // A lease sends the assignment before joining. An addressed join refusal carries no lease request ID.
+        if (msg['type'] === 'error' && lease && msg['sessionId'] === lease['sessionId']) return true
+        if (msg['requestId'] !== requestId) return false
+        if (msg['type'] === 'device:leased') lease = msg
+        return msg['type'] === 'device:lease-refused' ||
+          (lease !== undefined && msg['sessionId'] === lease['sessionId'] &&
+            (msg['type'] === 'device:ready' || msg['type'] === 'device:boot-error'))
+      }, BOOT_DEADLINE_MS)
+      if (reply['type'] !== 'device:ready' || !lease) {
+        throw new Error(String(reply['message'] ?? 'The leased device did not boot'))
+      }
+      const { sessionId, deviceId, deviceName, source } = lease
+      if (typeof sessionId !== 'string' || typeof deviceId !== 'string' || typeof deviceName !== 'string' ||
+        (source !== 'pool' && source !== 'boot')) throw new Error('Invalid device lease response')
+      this.held.add(sessionId)
+      this.released.delete(sessionId)
+      return { sessionId, deviceId, deviceName, source, watchUrl: this.watchUrlFor(sessionId, watchUrl) }
+    } catch (error) {
+      if (!socketChanged() && typeof lease?.['sessionId'] === 'string') this.disconnectDevice(lease['sessionId'])
+      throw error
+    }
+  }
+
   /** @returns where a person can watch this session in the dashboard — see `watchUrlFor`. */
   async connectDevice(sessionId: string): Promise<{ watchUrl: string }> {
     // Nothing here reads the stream (binary is dropped on arrival; screenshots are REST), so the relay sends none.

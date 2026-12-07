@@ -9,7 +9,7 @@ import { initDb, closeDb, getDb } from '../db'
 import { config } from '../lib/config'
 import { barrier, waitForOpen, waitForType, waitForTypeOrNull } from '@tapflowio/test-utils'
 import type {
-  AgentRegistered, AgentsListed, DeviceShutdownError, GenericError, InputError, SessionJoined,
+  AgentRegistered, AgentsListed, DeviceShutdownError, GenericError, InputError, InteractionHolder, SessionJoined,
   WatchAction, WatchEnded, WatchRefused,
 } from '@tapflowio/protocol'
 
@@ -128,6 +128,17 @@ describe('session watchers', () => {
   }
 
   async function settle(...sockets: WebSocket[]) { for (const s of sockets) await barrier(s) }
+
+  it('releases the MCP interaction when the same holder rejoins as a dashboard', async () => {
+    const { agent, sessionId } = await registerAgent()
+    const holder = await socket('switching-holder')
+    const announced = waitForType<InteractionHolder>(agent, 'interaction:holder')
+    await join(holder, sessionId, 'mcp')
+    expect(await announced).toMatchObject({ sessionId, payload: { mcp: true } })
+    const released = waitForType<InteractionHolder>(agent, 'interaction:holder')
+    await join(holder, sessionId, 'dashboard')
+    expect(await released).toMatchObject({ sessionId, payload: { mcp: false } })
+  })
 
   it('streams to a signed-in watcher of an MCP session, and to the holder as before', async () => {
     const { stream, sessionId } = await registerAgent()

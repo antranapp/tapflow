@@ -52,7 +52,7 @@ export async function stopTunnelBeforeExit(tunnel: TunnelPlugin | null | undefin
  * `tunnel` is read when the signal arrives, not when the handler is built, so a tunnel that
  * started after `process.on` is stopped too.
  */
-export function tunnelExitHandlers(opts: { tunnel: () => TunnelPlugin | null | undefined, cleanup?: () => void, timeoutMs?: number }): (code: number) => () => Promise<void> {
+export function tunnelExitHandlers(opts: { tunnel: () => TunnelPlugin | null | undefined, cleanup?: () => void, drain?: () => Promise<unknown>, timeoutMs?: number }): (code: number) => () => Promise<void> {
   let stopping = false
   return (code: number) => async (): Promise<void> => {
     if (stopping) {
@@ -63,7 +63,7 @@ export function tunnelExitHandlers(opts: { tunnel: () => TunnelPlugin | null | u
     opts.cleanup?.()
     const tunnel = opts.tunnel()
     if (tunnel) step('Stopping the tunnel…')
-    await stopTunnelBeforeExit(tunnel, opts.timeoutMs)
+    await Promise.allSettled([stopTunnelBeforeExit(tunnel, opts.timeoutMs), opts.drain?.()])
     process.exit(code)
   }
 }

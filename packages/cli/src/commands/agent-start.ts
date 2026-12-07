@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { AgentRegistry } from '@tapflowio/agent-core'
+import { AgentRegistry, type ConnectedAgent } from '@tapflowio/agent-core'
 import { config, assertInstallDir } from '@tapflowio/relay'
 import { requestAudioPermission, isAudioSupported } from '@tapflowio/ios-agent'
 import '@tapflowio/android-agent'
@@ -65,7 +65,7 @@ export async function cmdAgentStart(opts: AgentStartOptions): Promise<void> {
     requestAudioPermission(false)
   }
 
-  const agents: Array<{ disconnect(): void }> = []
+  const agents: ConnectedAgent[] = []
   const claims = new Map<string, () => void>()
 
   // **One agent per Mac, per platform, and the refusal is the feature.**
@@ -105,14 +105,18 @@ export async function cmdAgentStart(opts: AgentStartOptions): Promise<void> {
   // SIGTERM too (`kill`, a process manager): without it node dies without disconnecting, and every device's UI-tree
   // runner (a detached xcodebuild, about 650 MB each) outlives the agent. Registered before connecting, and reading
   // `agents` when the signal arrives, so a platform already up is stopped while a slower one is still connecting.
-  process.on('SIGINT', () => {
-    agents.forEach((a) => a.disconnect())
-    process.exit(0)
-  })
-  process.on('SIGTERM', () => {
-    agents.forEach((a) => a.disconnect())
-    process.exit(143)
-  })
+  let stopping = false
+  const stop = (code: number) => () => {
+    if (stopping) {
+      process.exit(code)
+      return
+    }
+    stopping = true
+    agents.forEach((agent) => agent.disconnect())
+    void Promise.allSettled(agents.map((agent) => agent.waitForDisconnect?.())).then(() => process.exit(code))
+  }
+  process.on('SIGINT', stop(0))
+  process.on('SIGTERM', stop(143))
 
   // ── Connect each registered platform ────────────────────────────────────
   for (const platform of platformsToRun) {
@@ -121,6 +125,11 @@ export async function cmdAgentStart(opts: AgentStartOptions): Promise<void> {
     try {
       const agent = await AgentRegistry.connect(platform, relayUrl, { deviceFilter: opts.device, token, lean: config.agent.lean })
       spinner.stop(true)
+      if (stopping) {
+        agent.disconnect()
+        await agent.waitForDisconnect?.()
+        return
+      }
       agents.push(agent)
     } catch (e) {
       spinner.stop(false)

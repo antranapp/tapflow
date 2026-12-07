@@ -1,0 +1,32 @@
+{
+  "viewport": {
+    "width": 402,
+    "height": 874
+  },
+  "nodes": [
+    {
+      "type": "Button",
+      "label": "General",
+      "identifier": "com.apple.settings.general",
+      "rect": {
+        "x": 20,
+        "y": 330,
+        "width": 362,
+        "height": 44
+      },
+      "enabled": true
+    },
+    {
+      "type": "SearchField",
+      "label": "Search",
+      "identifier": null,
+      "rect": {
+        "x": 16,
+        "y": 153.33333333333334,
+        "width": 370,
+        "height": 36
+      },
+      "enabled": true
+    }
+  ]
+}

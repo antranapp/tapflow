@@ -25,6 +25,20 @@ It also takes **one** simulator off the network and puts it back (#607), which o
 
 ## HOW
 
+### MCP interaction backend
+
+Set `TAPFLOW_INTERACTION_IOS=agent-device` on the agent Mac to opt in. A browser always uses native input.
+Single-panel simulator MCP holders can use the CLI after its device doctor passes. Tapflow launches the app and
+agent-device opens its session without `--relaunch` because 0.21.41 refuses input and snapshots before binding.
+Settings kept the PID simctl started. Each call pins the UDID, input uses current-interface points, and the
+viewport comes from the snapshot. A timed swipe uses `gesture pan`. That verb rejects
+`--no-post-gesture-stabilization` in 0.21.41. Warming the XCTest runner during boot avoids the spike's 10.87 s
+first pan. The external session uses its own accessibility tree and closes when the holder leaves. The
+CLI waits for cleanup on graceful shutdown so a device claim cannot outlive its agent process.
+
+On the reserved iPhone 16 Pro (iOS 18.6), MCP tab taps took 52/53 ms native and 1,142/880 ms via agent-device.
+Both displayed `Tapflow 한글 QA` in a SwiftUI text field, with type acknowledgements at 997 and 1,695 ms.
+
 - Assume macOS only. Throw a clear error on non-macOS environments.
 - Wrap all xcrun/simctl calls in dedicated functions so they can be swapped with mocks in tests.
 - Capture frames via SimulatorKit IOSurface and stream H.264 (default) or JPEG frames as WebSocket binary messages (≤30 fps).

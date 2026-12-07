@@ -10,10 +10,10 @@ import type { TapflowClient } from '../client.js'
 
 // What an agent pays for, measured the way it pays: the initialize result and the tool list, as a client receives
 // them. Every session carries these whether it tests anything or not, so they are held to a number.
-async function connect(): Promise<{ client: Client; tools: { name: string }[]; listBytes: number }> {
+async function connect(usesRunnerAccount = false): Promise<{ client: Client; tools: { name: string }[]; listBytes: number }> {
   const server = new McpServer({ name: 'tapflow', version: SERVER_VERSION }, { instructions: INSTRUCTIONS })
   // Only what the register wrapper calls before every tool; the guide tool touches nothing else.
-  registerTools(server, { reconnectIfClosed: async () => {}, releasedByReconnect: () => undefined } as unknown as TapflowClient)
+  registerTools(server, { usesRunnerAccount, reconnectIfClosed: async () => {}, releasedByReconnect: () => undefined } as unknown as TapflowClient)
   const [a, b] = InMemoryTransport.createLinkedPair()
   await server.connect(a)
   const client = new Client({ name: 'test', version: '0' })
@@ -49,6 +49,11 @@ describe('agent guide', () => {
     // appearing once a capture opens (`tools/list_changed`): as of 2026-11-26, Codex has that behind a flag that is off
     // and Cursor does not act on it reliably, so a capture opened there would have nothing to call. They cost 1,533 bytes.
     expect(listBytes + INSTRUCTIONS.length).toBeLessThanOrEqual(17_300)
+  })
+
+  it('lists the pool lease tool for a runner account', async () => {
+    const { tools } = await connect(true)
+    expect(tools.map(({ name }) => name)).toContain('lease_device')
   })
 
   it('returns the testing guide only when asked, and keeps it bounded', async () => {
