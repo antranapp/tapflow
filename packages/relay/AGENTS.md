@@ -117,6 +117,13 @@ iOS build format: `.app.zip` **or** `.tar.gz`/`.tgz` (EAS `eas build` simulator 
   out-of-band reboot replaces launchd and loses its marker. The next successful read therefore clears the record.
   Restoring provenance leaves ownership and selection to the existing lease path, which assigns the holder in
   the same synchronous turn.
+  `device:booting` invalidates the stream and cached geometry, while the pending boot is separate from the
+  reported power state. A rejected or unanswered marker-backed lease leaves its proof unverified until another
+  report. Only a confirmed shutdown makes it a cold candidate.
+  Apply `agent:devices` and send `agent:devices-applied` in the same synchronous handler. iOS follows a
+  marker-changing report with a WebSocket ping and blocks automated boots for those devices until the ordered
+  pong. A lease dispatched against the old marker can cross the report, and an unsolicited removal notice
+  uses the same frame type as the acknowledgement.
   An older agent still relies on its live session's boot history. Android does not report a marker today. Its
   equivalent live boot identity would be `/proc/sys/kernel/random/boot_id` read within the emulator.
 - **An input the relay cannot dispatch is answered here, with a reason.** The four terminal frames get an

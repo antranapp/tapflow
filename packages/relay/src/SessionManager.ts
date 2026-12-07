@@ -747,7 +747,7 @@ export class SessionManager {
     session.chromeData = undefined
     session.postures = undefined
     session.deviceInfo = undefined
-    session.deviceStatus = 'shutdown'
+    // Booting invalidates the stream, but only a shutdown or a device report confirms the device is off.
     // Called on `device:booting`: whatever we announced before is no longer true, and replaying it
     // to a browser that joins mid-boot would promise a stream that is being torn down.
     session.readySent = false

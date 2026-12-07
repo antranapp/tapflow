@@ -2722,7 +2722,13 @@ export class RelayServer {
     // Replacing, not doubling: a client never reuses a correlator, but forgetting the old timer
     // here is what keeps a replaced entry from firing after its successor was settled.
     this.forgetBoot(key)
-    const timer = setTimeout(() => this.forgetBoot(key), this.pendingBootTtlMs)
+    const timer = setTimeout(() => {
+      const session = this.sessions.get(sessionId)
+      if (boot?.markerBackedLease && session?.agentSocket === agentSocket && session.bootArmed?.requestId === requestId) {
+        this.bootProvenance.suspend(session)
+      }
+      this.forgetBoot(key)
+    }, this.pendingBootTtlMs)
     this.pendingBoots.set(key, { sessionId, requestId, agentSocket, timer, errorType, boot })
   }
 
@@ -3215,6 +3221,10 @@ export class RelayServer {
     // devices already up would never reach; an expired one would otherwise hide its device from every lease.
     for (const key of new Set(ofPlatform.map(hostKeyOf))) this.capacityDevices(this.sessions.getAllOnHost(key, hostKeyOf))
     const tier = payload.serviceTier ? { serviceTier: payload.serviceTier } : {}
+    // Cold boots have their own admission lifetime in lastBootPending. Warm boots can outlast their holder too.
+    const warming = new Set([...this.pendingBoots.values()]
+      .filter(p => p.boot?.cost === 'warm' && this.sessions.get(p.sessionId)?.agentSocket === p.agentSocket)
+      .map(p => p.sessionId))
     const candidates: LeaseCandidate[] = []
     const sessionOf = new Map<string, Session>()
     for (const s of ofPlatform) {
@@ -3222,7 +3232,7 @@ export class RelayServer {
       if (s.deviceGone) continue
       if (s.owner !== null || this.sessions.watchersOf(s.id).length > 0) continue
       if (s.evictingAt !== undefined && now - s.evictingAt < this.evictionGraceMs) continue
-      if (s.lastBootPending !== undefined) continue
+      if (s.lastBootPending !== undefined || warming.has(s.id)) continue
       // A person's idle countdown: theirs to come back to. Leasing it would wipe it with the run's reset.
       if (s.idleTimer !== null && !s.lastHolderWasAi) continue
       // Off, or up because automation brought it up through this relay. A simulator opened by hand, or one up before

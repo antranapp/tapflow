@@ -73,6 +73,10 @@ Both displayed `Tapflow 한글 QA` in a SwiftUI text field, with type acknowledg
   refresh read it asynchronously on offered, booted devices, in parallel and with a deadline. A failed probe reports
   the existing `unknown` status until a successful read. A successful `getenv` with empty stdout confirms there is
   no marker. Ready and shutdown invalidate any older list read still in flight.
+  An automated boot checks the last reported marker before it can reset a running simulator and again
+  after waiting for reset services. While a marker update crosses the control connection, the agent
+  refuses automated boots for that device until the relay has processed the report. Dashboard boots
+  retain the ordinary simctl startup path.
 - **`device:ready` means the device is up, not that the boot was accepted.** `simctl boot` returns on
   *initiation* and the device reaches `Booted` seconds later — measured 7.6s on an iPhone 17 Pro / iOS 26.5 —
   so `handleDeviceBoot` awaits `SimctlWrapper.waitUntilBooted` before it sends anything (#486). Android has

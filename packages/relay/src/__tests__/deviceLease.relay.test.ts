@@ -33,8 +33,8 @@ describe('the relay leases a device to an automation client', () => {
     await server.stop()
   })
 
-  async function start(bootGate?: { settleCapMs: number; noSampleMs: number }): Promise<void> {
-    server = new RelayServer({ port: 0, agentGraceMs: 20, bootGate })
+  async function start(bootGate?: { settleCapMs: number; noSampleMs: number }, pendingBootTtlMs?: number): Promise<void> {
+    server = new RelayServer({ port: 0, agentGraceMs: 20, bootGate, pendingBootTtlMs })
     await server.start()
     port = (server.address() as { port: number }).port
   }
@@ -82,6 +82,18 @@ describe('the relay leases a device to an automation client', () => {
     const m = await waitForType<DeviceLeaseRefused>(ws, 'device:lease-refused')
     expect(m.requestId).toBe(requestId)
     return m
+  }
+  function leaseOutcome(ws: WebSocket, requestId: string): Promise<DeviceLeased | DeviceLeaseRefused> {
+    return new Promise(resolve => {
+      const onMessage = (data: Buffer) => {
+        const frame = JSON.parse(data.toString()) as DeviceLeased | DeviceLeaseRefused
+        if ((frame.type !== 'device:leased' && frame.type !== 'device:lease-refused') || frame.requestId !== requestId) return
+        ws.off('message', onMessage)
+        resolve(frame)
+      }
+      ws.on('message', onMessage)
+      lease(ws, requestId)
+    })
   }
 
   /** Lease, let the agent answer the boot, and leave: what one finished run leaves behind. */
@@ -144,23 +156,52 @@ describe('the relay leases a device to an automation client', () => {
     expect((await refused(runner, 'different-boot')).reason).toBe('all-held')
   })
 
-  it('suspends proof after a marker-backed lease fails until the agent verifies it again', async () => {
-    await start()
+  it.each(['timeout', 'replacement', 'shutdown'] as const)('classifies a failed warm lease after booting and %s evidence', async (evidence) => {
+    await start({ settleCapMs: 1, noSampleMs: 1 })
     const mac = await restore()
     const runner = await open()
     const id = 'marked-boot-error'
     lease(runner, id)
     const { sessionId } = await leased(runner, id)
     await waitForType<DeviceBoot>(mac.ws, 'device:boot')
+    mac.ws.send(JSON.stringify({ type: 'device:booting', sessionId }))
+    await waitForType(runner, 'device:booting')
     mac.ws.send(JSON.stringify({ type: 'device:boot-error', sessionId, requestId: id, message: 'Could not confirm boot identity' }))
     await waitForType(runner, 'device:boot-error')
+    await refresh(mac, evidence === 'replacement' ? 'booted' : evidence === 'timeout' ? 'unknown' : 'shutdown',
+      evidence === 'replacement' ? anotherBoot : undefined)
     runner.send(JSON.stringify({ type: 'session:leave', sessionId }))
     runner.send(JSON.stringify({ type: 'agents:list' }))
     await waitForType(runner, 'agents:listed')
-    lease(runner, 'unverified')
-    expect((await refused(runner, 'unverified')).reason).toBe('all-held')
+    expect(await leaseOutcome(runner, 'retry')).toMatchObject(evidence === 'shutdown'
+      ? { type: 'device:leased', source: 'boot' }
+      : { type: 'device:lease-refused', reason: 'all-held' })
+    if (evidence === 'shutdown') return
     await refresh(mac, 'booted', bootId)
-    expect((await runOnce(mac, runner, 'verified', { cold: false, bootId })).source).toBe('pool')
+    if (evidence === 'timeout') {
+      expect((await runOnce(mac, runner, 'verified', { cold: false, bootId })).source).toBe('pool')
+    } else {
+      expect(await leaseOutcome(runner, 'different-boot')).toMatchObject({ type: 'device:lease-refused', reason: 'all-held' })
+    }
+  })
+
+  it('waits for new proof after an in-progress warm boot outlasts its holder and expires', async () => {
+    await start({ settleCapMs: 1, noSampleMs: 1 }, 500)
+    const mac = await restore()
+    const runner = await open()
+    lease(runner, 'unanswered')
+    const { sessionId } = await leased(runner, 'unanswered')
+    await waitForType<DeviceBoot>(mac.ws, 'device:boot')
+    mac.ws.send(JSON.stringify({ type: 'device:booting', sessionId }))
+    await waitForType(runner, 'device:booting')
+    runner.send(JSON.stringify({ type: 'session:leave', sessionId }))
+    runner.send(JSON.stringify({ type: 'agents:list' }))
+    await waitForType<AgentsListed>(runner, 'agents:listed')
+    expect(await leaseOutcome(runner, 'in-progress')).toMatchObject({ type: 'device:lease-refused', reason: 'all-held' })
+    await vi.waitFor(() => expect(sessions().get(sessionId)?.deviceStatus).toBe('unknown'))
+    expect(await leaseOutcome(runner, 'expired')).toMatchObject({ type: 'device:lease-refused', reason: 'all-held' })
+    await refresh(mac, 'booted', bootId)
+    expect((await runOnce(mac, runner, 'verified-after-expiry', { cold: false, bootId })).source).toBe('pool')
   })
 
   it('offers a tracked device as cold after a direct shutdown report', async () => {
@@ -214,7 +255,7 @@ describe('the relay leases a device to an automation client', () => {
     expect((await refused(runner, 'after-takeover-and-rebind')).reason).toBe('all-held')
   })
 
-  async function refresh(mac: { ws: WebSocket }, status: 'unknown' | 'booted', marker?: string) {
+  async function refresh(mac: { ws: WebSocket }, status: 'unknown' | 'booted' | 'shutdown', marker?: string) {
     mac.ws.send(JSON.stringify({ type: 'agent:devices', devices: [{ id: 'a', name: 'a', platform: 'ios', status, bootId: marker }] }))
     await waitForType(mac.ws, 'agent:devices-applied')
   }
