@@ -113,7 +113,9 @@ export async function cmdAgentStart(opts: AgentStartOptions): Promise<void> {
     }
     stopping = true
     agents.forEach((agent) => agent.disconnect())
-    void Promise.allSettled(agents.map((agent) => agent.waitForDisconnect?.())).then(() => process.exit(code))
+    const cleanup = agents.flatMap((agent) => agent.waitForDisconnect ? [agent.waitForDisconnect()] : [])
+    if (cleanup.length === 0) return process.exit(code)
+    return Promise.allSettled(cleanup).then(() => process.exit(code))
   }
   process.on('SIGINT', stop(0))
   process.on('SIGTERM', stop(143))
