@@ -1,5 +1,6 @@
 import http from 'http'
 import fs from 'fs'
+import { pipeline } from 'stream'
 import { pipeUpload, unlinkSafe, StorageFullError } from '../lib/uploads.js'
 import path from 'path'
 import { randomUUID } from 'crypto'
@@ -150,7 +151,9 @@ export function handleDownloadRecording(
 
   if (!row) { res.writeHead(404); res.end('Not found'); return }
 
-  if (new Date(row.expires_at).getTime() < Date.now()) {
+  // `expires_at` is UTC in SQLite's `YYYY-MM-DD HH:MM:SS` form. `new Date` would read that as the host's
+  // local time, and expire a recording hours early east of UTC, and late west of it.
+  if (Date.parse(`${row.expires_at.replace(' ', 'T')}Z`) < Date.now()) {
     db.prepare(`DELETE FROM recordings WHERE filename = ?`).run(filename)
     fs.unlink(path.join(recordingsDir, filename), () => {})
     res.writeHead(404); res.end('Expired'); return
@@ -168,7 +171,8 @@ export function handleDownloadRecording(
     'Content-Length': stat.size,
     'Content-Disposition': `attachment; filename="${filename}"`,
   })
-  fs.createReadStream(filePath).pipe(res)
+  // .pipe() does not pass a read error on: a file purged or unreadable after the stat would crash the relay.
+  pipeline(fs.createReadStream(filePath), res, () => {})
 }
 
 export function purgeExpiredRecordings(recordingsDir: string): void {
