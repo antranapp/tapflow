@@ -38,6 +38,12 @@ session while its XCTest runner still answered to the same PID 6.7 s later. Each
 daemon state directory. It sends `close` followed by `daemon stop --clean` to retire its XCTest runner and
 claims. The CLI waits for that cleanup on graceful shutdown.
 
+For the first native coordinate tap after a launch, wait for the expected screen or target in the UI tree.
+On iOS 18.6, a 55 ms `input:done` still landed on Home 171 ms after launch acknowledgement and almost six
+seconds after external cleanup. The native-to-native control also hit Home on an immediate tap. A PID and a
+ready touch helper cannot tell when the app's window takes input. The same-simulator rerun opened List on the
+first tap once the runner confirmed Form. See the [UIKit dispatch trace](../../.work/evidence/interaction-backends/handover/README.md).
+
 The agent sends typed text through stdin as one `type` step in `batch --steps-file /dev/stdin`. In agent-device
 0.21.41, standalone `type` rejects `--text-stdin`, and `fill` replaces existing text. The batch preserves append
 behavior while keeping the value out of the CLI's arguments and temporary files. The agent suppresses batch
