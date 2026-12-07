@@ -3019,7 +3019,6 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         }
         const generation = ++installState.appLaunchGeneration
         const bootSeq = installState.bootSeq
-        const interaction = this.interactions.get(sessionId)
         const device = installState.deviceId
         this.stopAppLogStream(installState)
         const installingHere = this.installing.get(installState.deviceId) ?? new Map<string, number>()
@@ -3040,8 +3039,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
             // AGENTS.md): without this, every tree and field read on it would answer that no app was launched.
             if (bundleId) {
               await this.queueAppSetup(device, async () => {
+                // The relay can reuse this install for the next holder, even if the original holder already left.
                 if (installState.appLaunchGeneration !== generation || installState.bootSeq !== bootSeq ||
-                    this.deviceStates.get(sessionId) !== installState || this.interactions.get(sessionId) !== interaction) return
+                    this.deviceStates.get(sessionId) !== installState) return
                 this.lastBundleIds.set(device, bundleId)
                 await this.observeApp(device, bundleId)
               })

@@ -104,6 +104,8 @@ export interface Session {
   lastBootExpired?: { requestId: string; booterClass: BooterClass }
   /** The relay shut this device down to make room. Until the agent confirms, it is neither counted nor offered. */
   evictingAt?: number
+  /** The latest dispatched shutdown, including across a rebind. Null marks an id-less dispatch. */
+  latestShutdownRequestId?: string | null
   /** An automation client joined while the idle timer was running and stopped it: its leave starts it again, so a
    *  device a person left is not kept up for good by a run that borrowed it. */
   idleResumeOnLeave: boolean

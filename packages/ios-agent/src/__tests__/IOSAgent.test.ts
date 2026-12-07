@@ -1211,6 +1211,25 @@ describe('IOSAgent', () => {
       } finally { finish(); h.agent.disconnect() }
     })
 
+    it('names the installed app for the observer after the MCP holder leaves', async () => {
+      const h = await setup({ interactionBackend: 'agent-device' })
+      let finish!: () => void
+      const parked = new Promise<void>(resolve => { finish = resolve })
+      const install = vi.spyOn(h.internals, 'installBuild').mockReturnValueOnce(parked)
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        await vi.waitFor(() => expect(h.start).toHaveBeenCalledTimes(1))
+        h.emit('app:install', { bundleId: 'com.new.app', filePath: '/test/App.app' }, 'released-install')
+        expect(install).toHaveBeenCalledOnce()
+        h.emit('interaction:holder', { mcp: false })
+        await vi.waitFor(() => expect(h.stop).toHaveBeenCalledTimes(1))
+        finish()
+        expect(await h.reply('released-install')).toMatchObject({ type: 'app:install-done' })
+        expect(h.simctl.setSimulatorEnv).toHaveBeenCalledWith('dev-1', 'TAPFLOW_OBSERVE_BUNDLE', 'com.new.app')
+        expect(h.internals.lastBundleIds.get('dev-1')).toBe('com.new.app')
+      } finally { finish(); h.agent.disconnect() }
+    })
+
     it('returns the last tree when a retry is still in flight at the deadline', async () => {
       const clock = rotationClock()
       const tick = clock.sleep.getMockImplementation()!

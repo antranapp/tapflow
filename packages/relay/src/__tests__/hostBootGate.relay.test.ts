@@ -4,9 +4,10 @@ import os from 'os'
 import path from 'path'
 import { WebSocket } from 'ws'
 import { RelayServer } from '../RelayServer'
+import type { SessionManager } from '../SessionManager'
 import { initDb, closeDb } from '../db'
 import { barrier, waitForOpen, waitForType, waitForTypeOrNull } from '@tapflowio/test-utils'
-import type { AgentRegistered, AgentsListed, DeviceBoot, DeviceBootError, DeviceBootWaiting, GenericError, SessionJoined } from '@tapflowio/protocol'
+import type { AgentRegistered, AgentsListed, DeviceBoot, DeviceBootError, DeviceBootWaiting, DeviceShutdown, GenericError, SessionJoined } from '@tapflowio/protocol'
 
 // The wiring half of `admission/HostBootGate.ts`. The gate's rules are in `hostBootGate.test.ts`; these check
 // that the relay's messages reach it, and the claims a unit test cannot make — that the paths which must *not*
@@ -43,12 +44,12 @@ describe('the relay routes boots through the per-Mac boot gate', () => {
     return ws
   }
 
-  /** An agent on Mac `agentId` with the named devices, all shut down. */
-  async function agent(agentId: string, deviceIds: string[], platform = 'ios') {
+  /** An agent on Mac `agentId` with the named devices, shut down by default. */
+  async function agent(agentId: string, deviceIds: string[], platform = 'ios', running: string[] = []) {
     const ws = await open()
     ws.send(JSON.stringify({
       type: 'agent:register', agentId, agentName: `${agentId}-${platform}`, platform,
-      devices: deviceIds.map((id) => ({ id, name: id, platform, status: 'shutdown' })),
+      devices: deviceIds.map((id) => ({ id, name: id, platform, status: running.includes(id) ? 'booted' : 'shutdown' })),
     }))
     const reply = await waitForType<AgentRegistered>(ws, 'agent:registered')
     return { ws, session: new Map(reply.registeredSessions.map((r) => [r.deviceId, r.sessionId])) }
@@ -387,6 +388,48 @@ describe('the relay routes boots through the per-Mac boot gate', () => {
       const shutdown = await waitForType<{ type: 'device:shutdown'; sessionId: string }>(mac.ws, 'device:shutdown')
       expect(shutdown.sessionId).toBe(mac.session.get('a'))
       expect((await waitForType<DeviceBoot>(mac.ws, 'device:boot')).sessionId).toBe(mac.session.get('b'))
+    })
+
+    it.each(['error', 'done'] as const)('routes a superseded shutdown %s after rebind without settling the capacity shutdown', async outcome => {
+      process.env['TAPFLOW_MAX_AUTOMATED_DEVICES'] = '1'
+      await start({ bootGate: { ...quickGate.bootGate, reboundMs: 1 } })
+      const mac = await agent('mac-1', ['a', 'b'])
+      await runAndLeave(mac, 'a')
+      const sessionId = mac.session.get('a')!
+      const caller = await open()
+      caller.send(JSON.stringify({ type: 'device:shutdown', sessionId, requestId: 'old-shutdown', payload: { deviceId: 'a' } }))
+      expect((await waitForType<DeviceShutdown>(mac.ws, 'device:shutdown')).requestId).toBe('old-shutdown')
+
+      const back = await agent('mac-1', ['a', 'b'], 'ios', ['a'])
+      expect(back.session.get('a')).toBe(sessionId)
+      const robot = await join(back.session.get('b')!, 'flow-runner')
+      boot(robot, back.session.get('b')!, 'b')
+      const newer = await waitForType<DeviceShutdown>(back.ws, 'device:shutdown')
+      expect(newer).toMatchObject({ sessionId })
+      expect(newer.requestId).toBeUndefined()
+      // Cover both requester routes: in the done case the original caller is now the holder.
+      if (outcome === 'done') {
+        caller.send(JSON.stringify({ type: 'session:start', sessionId }))
+        await waitForType<SessionJoined>(caller, 'session:joined')
+      }
+      const { sessions } = server as unknown as { sessions: SessionManager }
+      const state = () => sessions.get(sessionId)
+      const eviction = state()?.evictingAt
+      expect(eviction).toEqual(expect.any(Number))
+      const type = `device:shutdown-${outcome}`
+      back.ws.send(JSON.stringify({ type, sessionId, requestId: 'old-shutdown',
+        ...(outcome === 'error' ? { message: 'Shutdown was superseded' } : { payload: { deviceId: 'a' } }),
+      }))
+      expect(await waitForType(caller, type)).toMatchObject({ sessionId, requestId: 'old-shutdown' })
+      expect(state()).toMatchObject({ deviceStatus: 'shutdown', evictingAt: eviction, bootAfterShutdown: false,
+        lastBoot: { booterClass: 'automated' },
+      })
+
+      back.ws.send(JSON.stringify({ type: 'device:shutdown-error', sessionId, message: 'Capacity shutdown failed' }))
+      await barrier(back.ws)
+      expect(state()?.deviceStatus).toBe('booted')
+      expect(state()?.evictingAt).toBeUndefined()
+      expect(state()?.bootAfterShutdown).toBeUndefined()
     })
 
     // #1087: a person picked up a device automation left running, then their connection dropped. The device is waiting
