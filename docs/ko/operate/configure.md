@@ -113,7 +113,7 @@ SMTP_PASS=
 - **값의 우선순위**: 셸에 설정한 변수, `.env`, `tapflow.config.json` 순입니다.
 - **권한**: `init`은 파일을 생성한 사람만 읽을 수 있도록 만듭니다(`0600`). 직접 파일을 만들었다면 `chmod 600`을 실행하세요. 다른 사람이 파일에 접근할 수 있으면 모든 `tapflow` 명령이 경고를 출력하지만 파일은 읽습니다.
 - **`TAPFLOW_DATA_DIR`을 설정한 경우**: 명령은 `init`이 만든 데이터 디렉터리가 아니라 그 디렉터리의 `.env`를 읽습니다. 릴레이 시크릿도 그쪽에 넣으세요.
-- **설정할 수 없는 값**: `TAPFLOW_HOME`과 `TAPFLOW_DATA_DIR`은 `.env`의 위치를 결정하므로 이 파일에서 설정할 수 없습니다. `IDLE_TIMEOUT_MS`도 릴레이가 이 파일을 읽기 전에 읽으므로 설정할 수 없습니다. 셸이나 서비스 환경에서 설정하세요. 데이터 디렉터리는 `tapflow.config.json`의 `local.dataDir`로도 정할 수 있습니다.
+- **설정할 수 없는 값**: `TAPFLOW_HOME`과 `TAPFLOW_DATA_DIR`은 `.env`의 위치를 결정하므로 이 파일에서 설정할 수 없습니다. 셸이나 서비스 환경에서 설정하세요. 데이터 디렉터리는 `tapflow.config.json`의 `local.dataDir`로도 정할 수 있습니다.
 
 <a id="생성되는-파일"></a>
 
