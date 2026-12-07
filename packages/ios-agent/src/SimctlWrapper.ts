@@ -59,8 +59,6 @@ const REINSTALL_TIMEOUT_MS = 30_000
 // `Booted` appears in `simctl list` before the system services are up: `bootstatus` took 6–28 s more on an iOS 26.5
 // simulator. A reset sent in that gap reaches tccd and securityd before they serve.
 const BOOT_STATUS_TIMEOUT_MS = 60_000
-const BOOT_ID_ENV = 'TAPFLOW_BOOT_ID'
-const BOOT_ID_TIMEOUT_MS = 800
 
 // The rotation helper's `mach_msg` waits with no timeout, and rotations are queued one behind another
 // (#910), so one that never returns would hold every later rotation — and the boot that waits on one.
@@ -238,29 +236,15 @@ export class SimctlWrapper {
     return parseIntegratedScreens(await this.runner.execWithOpts({ timeoutMs: IO_ENUMERATE_TIMEOUT_MS }, 'io', udid, 'enumerate'))
   }
 
-  async boot(deviceId: string, bootId?: string): Promise<void> {
+  async boot(deviceId: string): Promise<void> {
     try {
-      // Only a successful new launchd gets this environment. An already-running simulator keeps its original marker.
-      if (bootId) {
-        await this.runner.execWithOpts({ env: simctlChildEnv({ [BOOT_ID_ENV]: bootId }) }, 'boot', deviceId)
-      } else {
-        await this.runner.exec('boot', deviceId)
-      }
+      await this.runner.exec('boot', deviceId)
     } catch (err: unknown) {
       const stderr = (err as { stderr?: string }).stderr ?? ''
       // already booted is not an error
       if ([stderr, err instanceof Error ? err.message : ''].some(text => text.includes('Unable to boot device in current state: Booted'))) return
       throw err
     }
-  }
-
-  /** Null means the probe failed. A successful read with no valid marker returns undefined. */
-  async readBootId(deviceId: string): Promise<string | undefined | null> {
-    const text = await this.runner.execWithOpts({ timeoutMs: BOOT_ID_TIMEOUT_MS }, 'getenv', deviceId, BOOT_ID_ENV)
-      .catch(() => null)
-    if (text === null) return null
-    const bootId = text.trim().toLowerCase()
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(bootId) ? bootId : undefined
   }
 
   // `boot` returns when CoreSimulator has *accepted* the boot, and the device reaches `Booted`

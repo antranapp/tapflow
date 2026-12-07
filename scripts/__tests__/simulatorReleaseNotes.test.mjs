@@ -13,14 +13,11 @@ const active = name => {
 }
 
 describe('simulator release notes', () => {
-  it.each([
-    ['reserved-simulator-interaction', ['DeviceLease.payload.clientKind', 'interaction:holder']],
-    ['warm-ios-boot-identity', ['bootId']],
-  ])('names the wire additions for %s in both release notes', (name, fields) => {
-    const changeset = active(name)
+  it('names the reserved simulator interaction fields in both release notes', () => {
+    const changeset = active('reserved-simulator-interaction')
     if (changeset === undefined) return
     const unreleased = notes('CHANGELOG.md').split(/^## \[/m)[1]
-    for (const field of fields) {
+    for (const field of ['DeviceLease.payload.clientKind', 'interaction:holder']) {
       expect(changeset).toContain(`\`${field}\``)
       expect(unreleased).toContain(`\`${field}\``)
     }

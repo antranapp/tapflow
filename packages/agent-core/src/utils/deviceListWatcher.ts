@@ -1,5 +1,4 @@
 import type { DeviceReport } from '@tapflowio/protocol'
-import type { DeviceStatus } from '../types.js'
 
 /** How often an agent re-reads its device list (#1085). Measured on a MacBook with 95 simulators: `simctl list` costs
  *  0.11–0.23 s and about 0.1 s of CPU, so this is about 0.3% of a core. */
@@ -13,8 +12,6 @@ export interface DeviceListWatcherOptions {
   send: (devices: DeviceReport[]) => void
   onReadError?: (e: unknown) => void
   intervalMs?: number
-  /** Report changes in whether the device's boot status is known. */
-  watchUnknownStatus?: boolean
 }
 
 /**
@@ -23,8 +20,7 @@ export interface DeviceListWatcherOptions {
  * `'device-updates'`, with the list the register carried as the baseline.
  *
  * What counts as a change is narrower than "different", and each exclusion is a value the relay keeps for itself:
- * - The relay tracks boots from `device:ready` and shutdowns. Agents that verify boot identity can opt in
- *   to reporting a transition through `unknown`, even if neither reading carries a marker.
+ * - `status` is not compared. The relay tracks boots from `device:ready` and shutdowns.
  * - `serviceTier` is not compared, for the same reason.
  * - A version going from a value to none is not a change. An Android emulator that is not running reports none, and
  *   its version has not changed.
@@ -38,7 +34,7 @@ export class DeviceListWatcher {
   private missingOnce = new Set<string>()
   private timer: ReturnType<typeof setInterval> | null = null
   private reading = false
-  /** Invalidates reads superseded by a new connection or a direct device event. */
+  /** Bumped by `start` and `stop`, so a read that outlives either is dropped instead of sent on a newer connection. */
   private generation = 0
   private readonly intervalMs: number
 
@@ -59,20 +55,6 @@ export class DeviceListWatcher {
     this.missingOnce.clear()
     // `reading` is left as it is: a read still pending from the last connection holds the next one back too, or a
     // wedged `simctl` would gain another read per reconnect. Its result is dropped by the generation check.
-  }
-
-  /** A ready/shutdown event carries newer evidence than a list read already in flight. */
-  noteBootId(deviceId: string, bootId: string | undefined, status?: DeviceStatus): void {
-    this.generation++
-    this.sent = this.sent.map(device => device.id === deviceId ? { ...device, bootId, status: status ?? device.status } : device)
-  }
-
-  /** Send a failed boot's observation now. The relay treats an omitted device as deregistered. */
-  reportBoot(deviceId: string, status: DeviceStatus, bootId: string | undefined): void {
-    if (this.timer === null || !this.sent.some(device => device.id === deviceId)) return
-    this.missingOnce.delete(deviceId)
-    this.noteBootId(deviceId, bootId, status)
-    this.options.send(this.sent)
   }
 
   /** One read. Public so a test can drive it without waiting out the interval. */
@@ -108,7 +90,7 @@ export class DeviceListWatcher {
       next.push(prev)
     }
 
-    if (!changed(this.sent, next, this.options.watchUnknownStatus ?? false)) return
+    if (!changed(this.sent, next)) return
     // The baseline keeps a version the read no longer carries, so its absence stays a non-change next time too.
     const before = new Map(this.sent.map((d) => [d.id, d]))
     this.sent = next.map((d) => (d.osVersion === undefined && before.get(d.id)?.osVersion !== undefined
@@ -118,14 +100,13 @@ export class DeviceListWatcher {
   }
 }
 
-function changed(sent: DeviceReport[], next: DeviceReport[], watchUnknownStatus: boolean): boolean {
+function changed(sent: DeviceReport[], next: DeviceReport[]): boolean {
   if (sent.length !== next.length) return true
   const before = new Map(sent.map((d) => [d.id, d]))
   return next.some((d) => {
     const prev = before.get(d.id)
     if (!prev) return true
-    if (prev.name !== d.name || prev.formFactor !== d.formFactor || prev.bootId !== d.bootId) return true
-    if (watchUnknownStatus && (prev.status === 'unknown') !== (d.status === 'unknown')) return true
+    if (prev.name !== d.name || prev.formFactor !== d.formFactor) return true
     return d.osVersion !== undefined && d.osVersion !== prev.osVersion
   })
 }

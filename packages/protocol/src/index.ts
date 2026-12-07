@@ -49,8 +49,6 @@ export interface DeviceReport {
   platform: string
   status: string
   osVersion?: string
-  /** UUID identifying the running boot. Absent when the agent cannot prove one. */
-  bootId?: string
   /** Absent from an agent that predates it, and from one that cannot tell. A relay drops a value it
    *  does not know rather than refusing the register, so a newer agent's new form factor reaches an
    *  older viewer as absent — which every consumer reads as "draw it as a phone". */
@@ -1038,8 +1036,6 @@ export interface DeviceReady {
      * already forwarded. A reader must not treat absent as `false`.
      */
     cold?: boolean
-    /** UUID of the running boot, when the agent could verify it. */
-    bootId?: string
     /** The tier this boot came up with. The relay records it as the device's current tier, since the device
      *  list it registered with is a snapshot. Absent from an agent that predates tiers. */
     serviceTier?: ServiceTier | 'unsupported'

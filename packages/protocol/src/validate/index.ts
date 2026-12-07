@@ -301,8 +301,6 @@ const BROWSER_INBOUND = {
 
 // ── agent → relay ────────────────────────────────────────────────────────────
 
-const reportedBootId = z.uuid().optional().catch(undefined)
-
 /** The eight the relay consumes. Every `.default()` below mirrors a `??` that is in `RelayServer` today,
  *  so an agent older than a field keeps working exactly as it does now — the default lands in the
  *  schema, where it is visible, instead of at the read site, where it read as defensive noise.
@@ -312,7 +310,6 @@ const reportedBootId = z.uuid().optional().catch(undefined)
 const deviceReports = z.array(z.object({
   id: z.string(), name: z.string(), platform: z.string(), status: z.string(),
   osVersion: z.string().optional(),
-  bootId: reportedBootId,
   // A form factor this relay does not know is a newer agent, not a broken one: the field goes and
   // the register stands. Anything that is not a string is still refused, the line `capabilities`
   // draws — `.catch` over the whole field would swallow that too.
@@ -808,26 +805,22 @@ type _NetworkError = Assert<E<'network:error', NetworkError>>
 type _AppLog = Assert<V<'app:log', AppLog>>
 type _AppLogRun = Assert<V<'app:log:run', AppLogRun>>
 
-const READY_FACTS = z.object({ payload: z.object({ cold: z.boolean().optional().catch(undefined), serviceTier: reportedTier, bootId: reportedBootId }) })
+const READY_FACTS = z.object({ payload: z.object({ cold: z.boolean().optional().catch(undefined), serviceTier: reportedTier }) })
 
 /**
- * What the relay reads off a forwarded `device:ready`: `cold`, the tier and the boot identity. Each is
+ * What the boot gate reads off a forwarded `device:ready`: `cold`, and the tier the boot came up with. Each is
  * checked, and reads as `undefined` when absent or malformed.
  *
  * `device:ready` stays in the Envelope tier because the relay forwards it, and refusing a malformed one would
- * leave a viewer waiting on a ready that was dropped. The fields the relay consumes get a parse of
+ * leave a viewer waiting on a ready that was dropped. The boot gate reads this one field, so it gets a parse of
  * its own rather than a cast: the field rule above holds — nothing unchecked reaches a type — without making the
  * forward depend on the rest of the payload. Absent and malformed read the same, as "unknown".
  */
-export function readyFacts(frame: unknown): { cold?: boolean; serviceTier?: ServiceTier | 'unsupported'; bootId?: string } {
+export function readyFacts(frame: unknown): { cold?: boolean; serviceTier?: ServiceTier | 'unsupported' } {
   const result = READY_FACTS.safeParse(frame)
   if (!result.success) return {}
-  const { cold, serviceTier: tier, bootId } = result.data.payload
-  return {
-    ...(cold !== undefined ? { cold } : {}),
-    ...(tier !== undefined ? { serviceTier: tier } : {}),
-    ...(bootId !== undefined ? { bootId } : {}),
-  }
+  const { cold, serviceTier: tier } = result.data.payload
+  return { ...(cold !== undefined ? { cold } : {}), ...(tier !== undefined ? { serviceTier: tier } : {}) }
 }
 
 /**

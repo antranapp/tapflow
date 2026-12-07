@@ -500,25 +500,6 @@ describe('readyFacts reads the checked fields the boot gate needs off a forwarde
   })
 })
 
-describe('optional bootId', () => {
-  const id = '2b6e465b-62da-4778-96ef-9c1773720e75'
-  it.each([
-    [{ bootId: id }, id],
-    [{}, undefined],
-    [{ bootId: 'not-a-uuid' }, undefined],
-  ])('checks boot identity independently on registration, refresh and ready (%j)', (facts, expected) => {
-    const devices = [{ id: 'd', name: 'Simulator', platform: 'ios', status: 'booted', ...facts }]
-    for (const type of ['agent:register', 'agent:devices'] as const) {
-      const msg = ok({ type, devices }).msg
-      expect(msg.type).toBe(type)
-      if (msg.type === 'agent:register' || msg.type === 'agent:devices') expect(msg.devices[0]?.bootId).toBe(expected)
-    }
-    const ready = { type: 'device:ready', sessionId: 's', payload: { deviceId: 'd', cold: true, ...facts } }
-    expect(ok(ready).msg.type).toBe('device:ready')
-    expect(readyFacts(ready)).toEqual({ cold: true, ...(expected ? { bootId: expected } : {}) })
-  })
-})
-
 describe('a boot can ask for a service tier', () => {
   const boot = (serviceTier: unknown) => parseInbound({ type: 'device:boot', sessionId: 's', requestId: 'r', payload: { deviceId: 'd', serviceTier } })
   it('takes a known tier and features', () => {

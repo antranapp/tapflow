@@ -203,7 +203,6 @@ function mockSimctl(booted: boolean | 'unknown' = false): SimctlWrapper {
     ]),
     formFactorsByType: vi.fn().mockResolvedValue(new Map([['type-iphone-15', 'phone']])),
     boot: vi.fn().mockResolvedValue(undefined),
-    readBootId: vi.fn().mockResolvedValue(undefined),
     shutdown: vi.fn().mockResolvedValue(undefined),
     erase: vi.fn().mockResolvedValue(undefined),
     uninstallApp: vi.fn().mockResolvedValue(undefined),
@@ -858,17 +857,13 @@ describe('IOSAgent', () => {
         lastBundleIds: Map<string, string>
         handleRelayMessage(msg: { type: string; sessionId: string; requestId?: string; payload?: unknown }): void
         sendMsg(msg: { type: string; requestId?: string }): void
-        sendOn(socket: WebSocket, msg: { type: string; devices?: unknown[] }): void
-        deviceWatcher: { tick(): Promise<void> }
         network: SimulatorNetwork
         ownedDevices: Set<string>
-        reportedBootIds: Map<string, string>
         ws: WebSocket
       }
       internals.lastBundleIds.set('dev-1', 'com.app')
       internals.deviceStates.get(agent.sessionId!)!.loadedChrome = { logicalWidth: 402, logicalHeight: 874 }
       const sent = vi.spyOn(internals, 'sendMsg')
-      const reports = vi.spyOn(internals, 'sendOn')
       const emit = (type: string, payload?: unknown, requestId?: string) =>
         internals.handleRelayMessage({ type, sessionId: agent.sessionId!, requestId, payload })
       const reply = async (requestId: string) => vi.waitFor(() => {
@@ -880,7 +875,7 @@ describe('IOSAgent', () => {
         emit('ui:tree:request', undefined, requestId)
         return reply(requestId)
       }
-      return { agent, emit, query, reply, start, bind, stop, warm, snapshot, tap, readNative, warmNative, internals, simctl, reports }
+      return { agent, emit, query, reply, start, bind, stop, warm, snapshot, tap, readNative, warmNative, internals, simctl }
     }
 
     it.each([
@@ -1120,23 +1115,8 @@ describe('IOSAgent', () => {
       } finally { finish(); h.agent.disconnect() }
     })
 
-    const reportedMarker = '2b6e465b-62da-4778-96ef-9c1773720e75'
-    const differentMarker = 'e23214f0-7e74-48c3-9a1f-1d64fb9a35f1'
-    const leaseReset = { uninstall: ['com.example.app'], clear: [] }
-
-    function markedResetSimctl() {
-      return Object.assign(mockSimctl(true), {
-        readBootId: vi.fn().mockResolvedValue(reportedMarker),
-        waitForBootStatus: vi.fn().mockResolvedValue(undefined),
-        uninstallAppForReset: vi.fn().mockResolvedValue(undefined),
-        resetKeychain: vi.fn().mockResolvedValue(undefined),
-        resetPrivacy: vi.fn().mockResolvedValue(undefined),
-        clearLocation: vi.fn().mockResolvedValue(undefined),
-      })
-    }
-
     it.each(['success', 'failure'] as const)('fences deferred simctl shutdown %s after a newer boot is ready', async outcome => {
-      const h = await setup({}, undefined, markedResetSimctl())
+      const h = await setup({})
       let finish!: () => void
       vi.mocked(h.simctl.shutdown).mockReturnValueOnce(new Promise<void>((resolve, reject) => {
         finish = () => outcome === 'success' ? resolve() : reject(new Error('old shutdown failed'))
@@ -1145,141 +1125,11 @@ describe('IOSAgent', () => {
         h.emit('device:shutdown', { deviceId: 'dev-1' }, 'deferred-shutdown')
         await vi.waitFor(() => expect(h.simctl.shutdown).toHaveBeenCalledWith('dev-1'))
         h.emit('device:boot', { deviceId: 'dev-1' }, 'replacement-ready')
-        expect(await h.reply('replacement-ready')).toMatchObject({ type: 'device:ready', payload: { bootId: reportedMarker } })
+        expect(await h.reply('replacement-ready')).toMatchObject({ type: 'device:ready' })
         finish()
         expect(await h.reply('deferred-shutdown')).toMatchObject({ type: 'device:shutdown-error', message: expect.stringContaining('superseded') })
-        expect(h.internals.reportedBootIds.get('dev-1')).toBe(reportedMarker)
         expect(h.internals.ownedDevices.has('dev-1')).toBe(true)
       } finally { finish(); h.agent.disconnect() }
-    })
-
-    it('refuses a lease crossed with a changed marker report until the relay applies it', async () => {
-      const simctl = markedResetSimctl()
-      const h = await setup({}, undefined, simctl)
-      const ping = vi.spyOn(h.internals.ws, 'ping').mockImplementationOnce(() => {})
-      try {
-        simctl.readBootId.mockResolvedValue(differentMarker)
-        await h.internals.deviceWatcher.tick()
-        // A removal notice can cross the list report too. It has the same type as its acknowledgement.
-        h.internals.ws.emit('message', Buffer.from(JSON.stringify({
-          type: 'agent:devices-applied', added: [], removed: [{ deviceId: 'another-device', sessionId: 'removed' }],
-        })))
-        h.internals.ws.emit('message', Buffer.from(JSON.stringify({
-          type: 'device:boot', sessionId: h.agent.sessionId, requestId: 'crossed-lease',
-          payload: { deviceId: 'dev-1', automation: true, runReset: leaseReset },
-        })))
-        expect(await h.reply('crossed-lease')).toMatchObject({ type: 'device:boot-error' })
-        expect(simctl.uninstallAppForReset).not.toHaveBeenCalled()
-        const probe = ping.mock.calls[0]?.[0]
-        expect(probe).toBeInstanceOf(Buffer)
-        const fencePassed = new Promise<void>(resolve => h.internals.ws.once('pong', () => resolve()))
-        h.internals.ws.ping(probe)
-        await fencePassed
-        h.emit('device:boot', { deviceId: 'dev-1', automation: true, runReset: leaseReset }, 'after-report')
-        expect(await h.reply('after-report')).toMatchObject({ type: 'device:ready', payload: { bootId: differentMarker } })
-        expect(simctl.uninstallAppForReset).toHaveBeenCalledTimes(1)
-      } finally { h.agent.disconnect() }
-    })
-
-    it.each(['shutdown', 'timeout'] as const)('keeps dashboard boot working with a stale marker after %s', async observation => {
-      const simctl = markedResetSimctl()
-      const h = await setup({}, undefined, simctl)
-      try {
-        if (observation === 'shutdown') {
-          vi.mocked(simctl.listDevices).mockResolvedValueOnce((await simctl.listDevices()).map(device => ({ ...device, status: 'shutdown' })))
-          simctl.readBootId.mockResolvedValue(undefined)
-        } else {
-          simctl.readBootId.mockResolvedValue(null)
-        }
-        h.emit('device:boot', { deviceId: 'dev-1' }, 'dashboard-boot')
-        expect(await h.reply('dashboard-boot')).toMatchObject({ type: 'device:ready' })
-        expect(simctl.boot).toHaveBeenCalledWith('dev-1')
-      } finally { h.agent.disconnect() }
-    })
-
-    it.each([null, undefined, differentMarker])('reports a live marker of %s and refuses reset before mutating the device', async marker => {
-      const h = await setup({}, undefined, markedResetSimctl())
-      vi.mocked(h.simctl.readBootId).mockResolvedValue(marker)
-      try {
-        h.emit('device:boot', { deviceId: 'dev-1', automation: true, runReset: leaseReset }, 'marked-boot')
-        expect(await h.reply('marked-boot')).toMatchObject({ type: 'device:boot-error', message: expect.stringContaining('boot identity') })
-        expect(h.reports.mock.calls.map(([, reply]) => reply)).toContainEqual(expect.objectContaining({
-          type: 'agent:devices', devices: [expect.objectContaining({
-            id: 'dev-1', status: marker === null ? 'unknown' : 'booted', bootId: marker ?? undefined,
-          })],
-        }))
-        if (marker === null) {
-          h.emit('device:boot', { deviceId: 'dev-1', automation: true, runReset: leaseReset }, 'retry-unconfirmed')
-          expect(await h.reply('retry-unconfirmed')).toMatchObject({ type: 'device:boot-error', message: expect.stringContaining('boot identity') })
-        }
-        expect(h.simctl.uninstallAppForReset).not.toHaveBeenCalled()
-        expect(h.simctl.boot).not.toHaveBeenCalled()
-      } finally { h.agent.disconnect() }
-    })
-
-    it('checks the reported marker again after waiting for reset services', async () => {
-      const h = await setup({}, undefined, markedResetSimctl())
-      vi.mocked(h.simctl.waitForBootStatus).mockImplementationOnce(async () => {
-        vi.mocked(h.simctl.readBootId).mockResolvedValue(undefined)
-      })
-      try {
-        h.emit('device:boot', { deviceId: 'dev-1', automation: true, runReset: leaseReset }, 'marked-wait')
-        expect(await h.reply('marked-wait')).toMatchObject({ type: 'device:boot-error', message: expect.stringContaining('boot identity') })
-        expect(h.simctl.waitUntilBooted).toHaveBeenCalledTimes(1)
-        expect(h.simctl.waitForBootStatus).toHaveBeenCalledTimes(1)
-        expect(h.simctl.uninstallAppForReset).not.toHaveBeenCalled()
-        expect(h.simctl.resetKeychain).not.toHaveBeenCalled()
-      } finally { h.agent.disconnect() }
-    })
-
-    it('uses the latest device-list report to guard a full erase', async () => {
-      const simctl = markedResetSimctl()
-      simctl.readBootId.mockResolvedValueOnce(undefined)
-      const h = await setup({}, undefined, simctl)
-      try {
-        const acknowledged = new Promise<void>(resolve => h.internals.ws.once('pong', () => resolve()))
-        await h.internals.deviceWatcher.tick()
-        await acknowledged
-        expect(h.reports.mock.calls.map(([, reply]) => reply)).toContainEqual(expect.objectContaining({
-          type: 'agent:devices', devices: [expect.objectContaining({ id: 'dev-1', bootId: reportedMarker })],
-        }))
-        simctl.readBootId.mockResolvedValue(differentMarker)
-        h.emit('device:boot', { deviceId: 'dev-1', automation: true, resetMode: 'full-erase' }, 'marked-erase')
-        expect(await h.reply('marked-erase')).toMatchObject({ type: 'device:boot-error', message: expect.stringContaining('boot identity') })
-        expect(simctl.shutdown).not.toHaveBeenCalled()
-        expect(simctl.erase).not.toHaveBeenCalled()
-      } finally { h.agent.disconnect() }
-    })
-
-    it('uses the marker from its own ready to guard the next reset', async () => {
-      const simctl = markedResetSimctl()
-      simctl.readBootId.mockResolvedValueOnce(undefined)
-      const h = await setup({}, undefined, simctl)
-      try {
-        h.emit('device:boot', { deviceId: 'dev-1' }, 'first-ready')
-        expect(await h.reply('first-ready')).toMatchObject({ type: 'device:ready', payload: { bootId: reportedMarker } })
-        simctl.readBootId.mockResolvedValue(undefined)
-        h.emit('device:boot', { deviceId: 'dev-1', automation: true, runReset: leaseReset }, 'after-ready')
-        expect(await h.reply('after-ready')).toMatchObject({ type: 'device:boot-error', message: expect.stringContaining('boot identity') })
-        expect(simctl.uninstallAppForReset).not.toHaveBeenCalled()
-      } finally { h.agent.disconnect() }
-    })
-
-    it('publishes a confirming list report after a warm ready following a probe failure', async () => {
-      const simctl = markedResetSimctl()
-      const h = await setup({}, undefined, simctl)
-      try {
-        simctl.readBootId.mockResolvedValue(null)
-        h.emit('device:boot', { deviceId: 'dev-1', automation: true }, 'unreadable')
-        expect(await h.reply('unreadable')).toMatchObject({ type: 'device:boot-error' })
-        simctl.readBootId.mockResolvedValue(reportedMarker)
-        h.emit('device:boot', { deviceId: 'dev-1' }, 'confirmed-ready')
-        expect(await h.reply('confirmed-ready')).toMatchObject({ type: 'device:ready', payload: { cold: false, bootId: reportedMarker } })
-        await h.internals.deviceWatcher.tick()
-        expect(h.reports.mock.calls.map(([, reply]) => reply)).toContainEqual(expect.objectContaining({
-          type: 'agent:devices', devices: [expect.objectContaining({ id: 'dev-1', status: 'booted', bootId: reportedMarker })],
-        }))
-      } finally { h.agent.disconnect() }
     })
 
     it('returns the last tree when a retry is still in flight at the deadline', async () => {

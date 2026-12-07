@@ -23,57 +23,6 @@ function setup(baseline: DeviceReport[], ...reads: Array<DeviceReport[] | Error>
 }
 
 describe('DeviceListWatcher (#1085)', () => {
-  it('reports a return from unknown to booted even when both readings have no boot ID', async () => {
-    const sent = vi.fn()
-    const booted = { ...A, status: 'booted' as const }
-    const watcher = new DeviceListWatcher({ read: async () => [booted], send: sent, watchUnknownStatus: true })
-    watcher.start([{ ...A, status: 'unknown' }])
-    await watcher.tick()
-    expect(sent).toHaveBeenCalledExactlyOnceWith([booted])
-    watcher.stop()
-  })
-
-  it('reports a boot marker disappearing, even if the device is still booted', async () => {
-    const booted = { ...A, status: 'booted' as const }
-    const { watcher, sent } = setup([{ ...booted, bootId: 'first' }], [booted])
-    await watcher.tick()
-    expect(sent).toEqual([[booted]])
-    watcher.stop()
-  })
-
-  it('drops a read in flight when the agent reports a new boot marker', async () => {
-    const sent = vi.fn()
-    let finish!: (devices: DeviceReport[]) => void
-    const watcher = new DeviceListWatcher({ read: () => new Promise(resolve => { finish = resolve }), send: sent })
-    watcher.start([A])
-    const stale = watcher.tick()
-    watcher.noteBootId('a', 'current')
-    finish([{ ...A, name: 'Older reading' }])
-    await stale
-    expect(sent).not.toHaveBeenCalled()
-    const current = watcher.tick()
-    finish([A])
-    await current
-    expect(sent).toHaveBeenCalledWith([A])
-    watcher.stop()
-  })
-
-  it('publishes a boot observation without waiting for the poll or replacing the other devices', async () => {
-    const sent = vi.fn()
-    const booted = { ...A, status: 'booted', bootId: 'first' }
-    let finish!: (devices: DeviceReport[]) => void
-    const watcher = new DeviceListWatcher({ read: () => new Promise(resolve => { finish = resolve }), send: sent })
-    watcher.start([booted, B])
-    try {
-      const stale = watcher.tick()
-      watcher.reportBoot('a', 'unknown', undefined)
-      expect(sent).toHaveBeenCalledExactlyOnceWith([{ ...booted, status: 'unknown', bootId: undefined }, B])
-      finish([booted, B])
-      await stale
-      expect(sent).toHaveBeenCalledTimes(1)
-    } finally { watcher.stop() }
-  })
-
   it('sends nothing while the list is the one registered', async () => {
     const { watcher, sent } = setup([A], [A], [A])
     await watcher.tick()

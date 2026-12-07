@@ -42,33 +42,11 @@ function mockRunner(outputs: Record<string, string> = {}): SimctlRunner {
 }
 
 describe('SimctlWrapper', () => {
-  it('reuses a simulator booted concurrently with a marker-bearing boot', async () => {
+  it('reuses a simulator booted concurrently when the diagnostic is in the error message', async () => {
     const runner = mockRunner()
-    vi.mocked(runner.execWithOpts).mockRejectedValueOnce(new Error('Unable to boot device in current state: Booted'))
-    await expect(new SimctlWrapper(runner).boot('a', '2b6e465b-62da-4778-96ef-9c1773720e75')).resolves.toBeUndefined()
-    expect(runner.execWithOpts).toHaveBeenCalledTimes(1)
-  })
-  const bootId = 'ea99ad18-2f2e-4d04-844f-47f92f247d2c'
-
-  it('passes the marker into the new boot and reads it back asynchronously', async () => {
-    const runner = mockRunner({ getenv: `${bootId}\n` })
-    const simctl = new SimctlWrapper(runner)
-    await simctl.boot('a', bootId)
-    expect(runner.execWithOpts).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({ SIMCTL_CHILD_TAPFLOW_BOOT_ID: bootId }),
-    }), 'boot', 'a')
-    await expect(simctl.readBootId('a')).resolves.toBe(bootId)
-    expect(runner.execWithOpts).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: expect.any(Number) }), 'getenv', 'a', 'TAPFLOW_BOOT_ID')
-  })
-
-  it('distinguishes a missing or malformed marker from a timed-out command', async () => {
-    const runner = mockRunner({ getenv: 'malformed' })
-    const simctl = new SimctlWrapper(runner)
-    await expect(simctl.readBootId('a')).resolves.toBeUndefined()
-    vi.mocked(runner.execWithOpts).mockResolvedValueOnce('')
-    await expect(simctl.readBootId('a')).resolves.toBeUndefined()
-    vi.mocked(runner.execWithOpts).mockRejectedValueOnce(new Error('simctl getenv timed out'))
-    await expect(simctl.readBootId('a')).resolves.toBeNull()
+    vi.mocked(runner.exec).mockRejectedValueOnce(new Error('Unable to boot device in current state: Booted'))
+    await expect(new SimctlWrapper(runner).boot('a')).resolves.toBeUndefined()
+    expect(runner.exec).toHaveBeenCalledWith('boot', 'a')
   })
 
   // A multi-panel device (iPhone Duo) is told apart by its type's capabilities.plist, read once per connect

@@ -66,17 +66,6 @@ Both displayed `Tapflow 한글 QA` in a SwiftUI text field, with type acknowledg
 - Wrap all xcrun/simctl calls in dedicated functions so they can be swapped with mocks in tests.
 - Capture frames via SimulatorKit IOSurface and stream H.264 (default) or JPEG frames as WebSocket binary messages (≤30 fps).
 - `connect` only registers devices with the relay — it never boots one. Booting is on-demand via `device:boot` (dashboard / MCP). The `deviceFilter` option (CLI `--device`) narrows which devices are exposed to the relay (parity with android-agent), not a boot target.
-- **An automated cold boot carries its identity in the simulator's launchd environment.** Pass a random UUID
-  as `SIMCTL_CHILD_TAPFLOW_BOOT_ID` to `simctl boot`. The environment is applied when CoreSimulator starts
-  launchd. Writing the marker after boot would let a concurrent external boot acquire false provenance. The
-  marker survives an agent restart and disappears on simulator shutdown and erase. Registration and list
-  refresh read it asynchronously on offered, booted devices, in parallel and with a deadline. A failed probe reports
-  the existing `unknown` status until a successful read. A successful `getenv` with empty stdout confirms there is
-  no marker. Ready and shutdown invalidate any older list read still in flight.
-  An automated boot checks the last reported marker before it can reset a running simulator and again
-  after waiting for reset services. While a marker update crosses the control connection, the agent
-  refuses automated boots for that device until the relay has processed the report. Dashboard boots
-  retain the ordinary simctl startup path.
 - **`device:ready` means the device is up, not that the boot was accepted.** `simctl boot` returns on
   *initiation* and the device reaches `Booted` seconds later — measured 7.6s on an iPhone 17 Pro / iOS 26.5 —
   so `handleDeviceBoot` awaits `SimctlWrapper.waitUntilBooted` before it sends anything (#486). Android has
