@@ -112,7 +112,7 @@ iOS build format: `.app.zip` **or** `.tar.gz`/`.tgz` (EAS `eas build` simulator 
   correlated to a dispatched automated boot can establish a record. The returning agent must report the
   same live `bootId` for the relay to restore `lastBoot` on a vacant session with no pending boot. A shutdown,
   deregistration, changed or missing marker, or person taking the device retires the record. Restoring provenance
-  leaves ownership and selection to the existing lease path, which claims a device before answering the lease.
+  leaves ownership and selection to the existing lease path, which assigns the holder in the same synchronous turn.
   An older agent still relies on its live session's boot history. Android does not report a marker today. Its
   equivalent live boot identity would be `/proc/sys/kernel/random/boot_id` read within the emulator.
 - **An input the relay cannot dispatch is answered here, with a reason.** The four terminal frames get an
