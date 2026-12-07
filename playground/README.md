@@ -52,3 +52,17 @@ fly deploy . --config playground/fly.toml
 
 - `tapflow-relay-test.fly.dev`는 검증 전용 인스턴스다. 팀 운영 환경으로 사용하지 않는다.
 - fly.io machine은 트래픽이 없으면 자동으로 중지된다 (`auto_stop_machines = 'stop'`).
+
+## Unwrap 입력 회귀 테스트 (macOS)
+
+입력이나 스트리밍을 변경한 PR은 머지 전에 해당 브랜치에서 이 스모크 테스트를 실행한다. 설치된 iOS 테스트 시뮬레이터의 UUID, iOS 18–26용 Unwrap ZIP, iOS 27용 Unwrap ZIP을 지정한다. ImageMagick과 영어 데이터가 설치된 Tesseract가 필요하다. 이미 부팅된 테스트용 시뮬레이터를 쓰면 준비 시간을 줄일 수 있다.
+
+```sh
+pnpm --filter @tapflowio/playground exec tsx --conditions=source unwrap-input-matrix.ts \
+  --legacy /path/to/compatible/Unwrap.app.zip \
+  --modern /path/to/current/Unwrap.app.zip \
+  --device SIMULATOR_UUID \
+  --device DUO_UUID@folded --device DUO_UUID@unfolded
+```
+
+별도의 로컬 릴레이에서 각 기기에 빌드를 설치하고 실행한 뒤 탭, 드래그, 키보드 입력과 홈 버튼을 순서대로 검사한다. 라이브 화면에서 결과를 확인하고 출력 디렉터리에 스크린샷, 빌드 해시, `results.json`을 남긴다. 실패한 항목이 있으면 종료 코드 `1`을 반환한다. Dashboard의 브라우저 렌더링과 Flow Capture 썸네일은 별도 테스트가 필요하다.
