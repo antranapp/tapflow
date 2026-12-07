@@ -55,6 +55,10 @@ export class Router {
           json(res, 413, { error: 'Body too large' })
           return true
         }
+        if (err instanceof InvalidJsonError) {
+          json(res, 400, { error: 'Invalid JSON' })
+          return true
+        }
         // 관측성: 스택을 삼키지 말고 기록한다. 단 응답 본문에는 상세를 노출하지 않는다.
         const detail = err instanceof Error ? (err.stack ?? err.message) : String(err)
         logger.error(redactSecrets(`${method} ${url} — handler error: ${detail}`))
@@ -83,6 +87,11 @@ export class BodyTooLargeError extends Error {
   constructor() { super('Body too large') }
 }
 
+/** Thrown by `readJson` when the request body is not a valid JSON object; `Router.handle` answers it with 400. */
+export class InvalidJsonError extends SyntaxError {
+  constructor(readonly reason: 'syntax' | 'shape' = 'syntax') { super('Invalid JSON') }
+}
+
 /**
  * Bounded because login, password reset and setup call this before any credential is checked: an unbounded
  * read let one anonymous request hold as much memory as it cared to send.
@@ -90,7 +99,16 @@ export class BodyTooLargeError extends Error {
 export async function readJson<T = unknown>(req: http.IncomingMessage): Promise<T> {
   const buf = await readBodyLimited(req, MAX_JSON_BODY_BYTES)
   if (buf === null) throw new BodyTooLargeError()
-  return JSON.parse(buf.toString('utf-8')) as T
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(buf.toString('utf-8'))
+  } catch {
+    throw new InvalidJsonError()
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new InvalidJsonError('shape')
+  }
+  return parsed as T
 }
 
 /**

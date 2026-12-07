@@ -13,6 +13,7 @@ import { isBlockedAddress } from '../lib/webhookUrl'
 import type { LookupFn } from '../lib/safeHttp'
 import { makeAppZip } from './helpers/zipFixture'
 import { assertArchiveTools } from './helpers/archivePrereqs'
+import { thinMacho, PLATFORM_IOS, PLATFORM_IOSSIMULATOR } from './helpers/machoFixture'
 
 const XML_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -72,7 +73,7 @@ beforeAll(() => {
     .run(1, 'view', hashPat(VIEW_PAT), 'view')
   db.prepare("INSERT INTO runners (id, label) VALUES (1, 'ci')").run()
   db.prepare('INSERT INTO runner_tokens (runner_id, token_hash) VALUES (1, ?)').run(hashPat(RUNNER_TOKEN))
-  zipBytes = fs.readFileSync(makeAppZip(fixtureDir, 'ImportedApp', XML_PLIST))
+  zipBytes = fs.readFileSync(makeAppZip(fixtureDir, 'ImportedApp', XML_PLIST, thinMacho({ platform: PLATFORM_IOSSIMULATOR })))
 })
 
 afterAll(() => {
@@ -110,6 +111,18 @@ describe('POST /api/v1/builds/import through RelayServer', () => {
   it('missing url is 400', async () => {
     const r = await importJson(port, { Cookie: DEV_COOKIE() }, { filename: 'a.apk' })
     expect(r).toEqual({ status: 400, body: { error: 'url is required' } })
+  })
+
+  it.each([{ body: null }, { body: [] }, { body: 42 }])('reports a missing url for $body', async ({ body }) => {
+    const r = await importJson(port, { Cookie: DEV_COOKIE() }, body)
+    expect(r).toEqual({ status: 400, body: { error: 'url is required' } })
+  })
+
+  it('reports invalid JSON syntax separately', async () => {
+    const r = await send(port, 'POST', '/api/v1/builds/import', {
+      'Content-Type': 'application/json', Cookie: DEV_COOKIE(),
+    }, '{')
+    expect(r).toEqual({ status: 400, body: { error: 'Body must be JSON' } })
   })
 
   it('a Viewer gets 403', async () => {
@@ -167,6 +180,16 @@ describe('handleImportBuild against a local source', () => {
     expect(imported.body).toMatchObject({ bundle_id: 'com.example.imported', version_name: '3.0.0', build_number: '7', platform: 'ios', version_label: 'task-123', app_id: uploaded.body.app_id })
     const row = getDb().prepare('SELECT bundle_id FROM builds_effective WHERE id = ?').get(imported.body.id) as { bundle_id: string } | undefined
     expect(row?.bundle_id).toBe('com.example.imported')
+  })
+
+  it('rejects a device-only iOS archive with the upload validation error', async () => {
+    const zipPath = makeAppZip(fixtureDir, 'DeviceApp', XML_PLIST, thinMacho({ platform: PLATFORM_IOS }))
+    srcHandler = (_req, res) => res.end(fs.readFileSync(zipPath))
+    const r = await importJson(relayPort, { Cookie: DEV_COOKIE() }, {
+      url: `http://ci.test:${srcPort}/DeviceApp.app.zip`,
+    })
+    expect(r.status).toBe(400)
+    expect(r.body.error).toMatch(/device-only slices/)
   })
 
   it('a runner\'s import of a bundle ID no app has is refused, leaving no app, no build and no file', async () => {

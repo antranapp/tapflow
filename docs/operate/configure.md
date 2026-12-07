@@ -103,7 +103,7 @@ SMTP_PASS=
 - **Which value wins**: a variable set in the shell, then `.env`, then `tapflow.config.json`.
 - **Permissions**: `init` creates the file readable only by you (`0600`). If you create it yourself, run `chmod 600` on it. If anyone else has access to it, every `tapflow` command warns and reads it anyway.
 - **With `TAPFLOW_DATA_DIR` set**: commands read `.env` from that directory, not from the data directory `init` created, so put the secrets there.
-- **What it cannot set**: `TAPFLOW_HOME` and `TAPFLOW_DATA_DIR`, because they decide where `.env` is, and `IDLE_TIMEOUT_MS`, which the relay reads before it loads the file. Set them in the shell or the service's environment. The data directory can also be set as `local.dataDir` in `tapflow.config.json`.
+- **What it cannot set**: `TAPFLOW_HOME` and `TAPFLOW_DATA_DIR`, because they decide where `.env` is. Set them in the shell or the service's environment. The data directory can also be set as `local.dataDir` in `tapflow.config.json`.
 
 <a id="what-gets-created"></a>
 

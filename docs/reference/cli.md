@@ -295,7 +295,7 @@ It asks first (`[y/N]`). An answer starting with `y` goes ahead; anything else p
 
 ## `tapflow status`
 
-List the agents connected to the relay and their devices. It does not show which devices are in use: every device is listed as idle and the active session count is `0`. To see who is using a device, open the dashboard.
+List the agents connected to the relay and their devices. A device in use is marked `◉` and counted in the active sessions. When an AI agent or a flow run is using it, the line also names the signed-in user and the client, such as `← ann@example.com (mcp)`. A client that connected on the relay host without signing in shows as `local`. A device a teammate is using is marked without a name.
 
 ```sh
 tapflow status
@@ -313,10 +313,11 @@ tapflow status
   ● agent  ◉ in use  ○ idle
 
   ● mac-mini-office.local  (iOS)
-      ○  iPhone 16 Pro
-      ○  iPhone 15
+      ◉  iPhone 16 Pro  ← ann@example.com (mcp)
+      ◉  iPhone 15
+      ○  iPhone 14
 
-  1 agent(s) · 2 device(s) · 0 active session(s)
+  1 agent(s) · 3 device(s) · 2 active session(s)
 ```
 
 
@@ -337,6 +338,8 @@ tapflow logs
 The relay shows these entries only to its own host, so run the command there. It cannot read a relay that serves HTTPS: by default it sends plain HTTP, which that relay does not answer, and `--relay https://localhost:<port>` fails the certificate check, because the certificate does not name `localhost`. Read the terminal or service output instead. From another machine it gets `403`, and the CLI says what to run on the relay host instead. Under Docker, a CLI outside the container counts as another machine; use `docker compose logs relay`. Exits with `1` when the relay cannot be reached or refuses.
 
 ## `tapflow flow run`
+
+<Badge type="warning" text="Experimental" />
 
 Replay saved flow files with no AI model. How to write them is in the [Flow Reference](/automation/flows).
 
@@ -484,7 +487,7 @@ Stop the relay first. If something is listening on the relay's port (`local.port
 What it does:
 
 - Renames `.tapflow-data/` to `.tapflow/data/` in one filesystem rename, with no copy and no half-moved state.
-- Points `local.dataDir` in `tapflow.config.json` at the new place when its value is exactly `.tapflow-data`. Any other value is left as it is, including another spelling of the same directory such as `./.tapflow-data`: change that one yourself, or the relay starts on an empty database in the old place.
+- Points `local.dataDir` in `tapflow.config.json` at `.tapflow/data` when it resolves to `.tapflow-data` against the config file's directory (including `./.tapflow-data`, `.tapflow-data/`, an absolute path, or a symlink). Any path pointing elsewhere or failing to resolve is left unchanged, and if `TAPFLOW_DATA_DIR` still points to the moved directory, the command prints a warning.
 - Adds `.tapflow/data/` and `.tapflow/artifacts/` to `.gitignore`, creating it only inside a git repository.
 
 Existing installs keep working without it: a `local.dataDir` you set is honored, and an install with no config keeps reading `.tapflow-data/`. If the two paths are on different filesystems, or both already exist, the command stops and prints the manual step. The config is rewritten before the move and put back if the move fails; if it cannot be put back, the command prints the value to set it back to. `--ignore-running-devices` is refused.

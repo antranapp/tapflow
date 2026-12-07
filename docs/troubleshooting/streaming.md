@@ -58,7 +58,7 @@ To lift the cap on the LAN, serve the relay over HTTPS ([HTTPS](/operate/https))
 
 Leaving the device screen in the dashboard shuts the device down at once. Closing the tab or losing the connection does not: the device waits 5 minutes for you, then shuts down ([Leave a session](/testing/qa-session#leave-a-session), [Return to a session](/testing/qa-session#return-to-a-session)). A session that stays open never times out, even with no input.
 
-To change the 5 minutes, set `IDLE_TIMEOUT_MS` in the relay's environment (the shell or service that starts it, not the data directory's `.env`) in milliseconds, written as plain digits (for example `600000`), and restart the relay. The relay reads only the leading number, so `1e6` is read as 1 millisecond, and a value that is not a number at all shuts devices down almost at once.
+To change the wait, set `IDLE_TIMEOUT_MS` in the data directory's `.env` or the relay's environment and restart the relay. Use milliseconds, for example `600000` for 10 minutes. The relay uses the 5-minute default if the value is invalid.
 
 ### A notice says the session ended or cannot start {#session-notices}
 
