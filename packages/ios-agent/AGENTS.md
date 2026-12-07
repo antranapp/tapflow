@@ -33,8 +33,15 @@ agent-device opens its session without `--relaunch` because 0.21.41 refuses inpu
 Settings kept the PID simctl started. Each call pins the UDID, input uses current-interface points, and the
 viewport comes from the snapshot. A timed swipe uses `gesture pan`. That verb rejects
 `--no-post-gesture-stabilization` in 0.21.41. Warming the XCTest runner during boot avoids the spike's 10.87 s
-first pan. The external session uses its own accessibility tree and closes when the holder leaves. The
-CLI waits for cleanup on graceful shutdown so a device claim cannot outlive its agent process.
+first pan. The external session uses its own accessibility tree. On iOS 18.6, plain `close` released the
+session while its XCTest runner still answered to the same PID 6.7 s later. Each backend now uses a private
+daemon state directory. It sends `close` followed by `daemon stop --clean` to retire its XCTest runner and
+claims. The CLI waits for that cleanup on graceful shutdown.
+
+The agent sends typed text through stdin as one `type` step in `batch --steps-file /dev/stdin`. In agent-device
+0.21.41, standalone `type` rejects `--text-stdin`, and `fill` replaces existing text. The batch preserves append
+behavior while keeping the value out of the CLI's arguments and temporary files. The agent suppresses batch
+error detail because the CLI can echo the value. XCTest may still include typed text in its platform diagnostics.
 
 On the reserved iPhone 16 Pro (iOS 18.6), MCP tab taps took 52/53 ms native and 1,142/880 ms via agent-device.
 Both displayed `Tapflow 한글 QA` in a SwiftUI text field, with type acknowledgements at 997 and 1,695 ms.

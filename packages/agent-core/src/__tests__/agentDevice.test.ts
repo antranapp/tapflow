@@ -1,26 +1,32 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentDeviceBackend, agentDevicePoint, parseAgentDeviceSnapshot, type AgentDeviceRunner } from '../utils/agentDevice.js'
 import snapshot from './fixtures/agent-device-ios.json'
 
 const ok = (data: unknown) => ({ stdout: JSON.stringify({ success: true, data }), exitCode: 0 })
+const backends: AgentDeviceBackend[] = []
 const build = () => {
   const run = vi.fn<AgentDeviceRunner>(async (args) => {
-    switch (args[7]) {
+    switch (args[args[3] === 'daemon' ? 3 : 9]) {
       case 'doctor': return ok({ status: 'pass' })
       case 'capabilities': return ok({ availableCommands: ['open', 'prepare', 'press', 'gesture', 'snapshot', 'home', 'type', 'keyboard'] })
       case 'snapshot': return ok(snapshot)
+      case 'batch': return ok({ executed: 1, results: [{ ok: true }] })
+      case 'daemon': return ok({ cleanupConfidence: 'known' })
       default: return ok({})
     }
   })
   const backend = new AgentDeviceBackend({ udid: 'reserved-simulator', bundleId: () => 'com.apple.Preferences', turn: () => 0, run })
-  const command = (...args: string[]) => ['--platform', 'ios', '--udid', 'reserved-simulator', '--session', 'tapflow-reserved-simulator', '--json', ...args]
-  return { backend, command, run }
+  backends.push(backend)
+  const stateFlags = () => ['--state-dir', run.mock.calls[0]?.[0][1], '--json']
+  const command = (...args: string[]) => [...stateFlags(), '--platform', 'ios', '--udid', 'reserved-simulator', '--session', 'tapflow-reserved-simulator', ...args]
+  return { backend, command, run, stateFlags }
 }
 
 describe('agent-device backend', () => {
+  afterEach(async () => { await Promise.allSettled(backends.splice(0).map((backend) => backend.stop())) })
+
   it('binds the launched app, converts points and pans with a duration', async () => {
-    const { backend, command, run } = build()
-    await backend.probe()
+    const { backend, command, run, stateFlags } = build()
     await backend.start()
     expect(await backend.tap({ x: 0.5, y: 0.5 }, 600)).toBe('delivered')
     expect(await backend.swipe({ x: 0.5, y: 0.75 }, { x: 0.25, y: 0.5 }, 300)).toBe('delivered')
@@ -28,7 +34,38 @@ describe('agent-device backend', () => {
     expect(run).toHaveBeenCalledWith(command('press', '201', '437', '--hold-ms', '600'), 15_000)
     expect(run).toHaveBeenCalledWith(command('gesture', 'pan', '201', '656', '-100', '-219', '300'), 15_000)
     await backend.stop()
-    expect(run).toHaveBeenLastCalledWith(command('close'), 15_000)
+    expect(run.mock.calls.slice(-2)).toEqual([
+      [command('close'), 15_000],
+      [[...stateFlags(), 'daemon', 'stop', '--clean'], 30_000],
+    ])
+  })
+
+  it('cleans its own daemon after a failed close and leaves the second backend on a separate daemon', async () => {
+    const first = build()
+    const second = build()
+    await first.backend.start()
+    await first.backend.bind()
+    await second.backend.start()
+    expect(new Set([first.stateFlags()[1], second.stateFlags()[1]]).size).toBe(2)
+    first.run.mockResolvedValueOnce({ stdout: JSON.stringify({ success: false, error: { message: 'close refused' } }), exitCode: 1 })
+    await expect(first.backend.stop()).rejects.toThrow('close refused')
+    expect(first.run).toHaveBeenLastCalledWith([...first.stateFlags(), 'daemon', 'stop', '--clean'], 30_000)
+    await second.backend.stop()
+  })
+
+  it('sends the append step through stdin and verifies the batch result', async () => {
+    const { backend, command, run } = build()
+    await backend.start()
+    await backend.bind()
+    const text = '--한글\nmore'
+    expect(await backend.typeText(text)).toBe('delivered')
+    expect(run).toHaveBeenLastCalledWith(
+      command('batch', '--steps-file', '/dev/stdin', '--on-error', 'stop'),
+      15_000,
+      JSON.stringify([{ command: 'type', input: { text } }]),
+    )
+    run.mockResolvedValueOnce(ok({ executed: 1, results: [{ ok: false, error: { message: text } }] }))
+    await expect(backend.typeText(text)).rejects.toThrow('agent-device could not type into the focused input')
   })
 
   it.each([

@@ -1,24 +1,30 @@
 import { execFile } from 'node:child_process'
-import { homedir } from 'node:os'
+import { mkdtemp, rm, rmdir } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { InputErrorReason, UIElement, UIElementRole } from '@tapflowio/protocol'
 import { fromFramePoint, type InterfaceTurn } from '@tapflowio/protocol/screen'
 import type { InteractionBackend, InteractionCapability, InteractionPoint, InteractionTree } from '../InteractionBackend.js'
 
-export type AgentDeviceRunner = (args: readonly string[], timeoutMs: number) => Promise<{ stdout: string; exitCode: number }>
+export type AgentDeviceRunner = (args: readonly string[], timeoutMs: number, stdin?: string) => Promise<{ stdout: string; exitCode: number }>
 
-export const runAgentDevice: AgentDeviceRunner = (args, timeout) => new Promise((resolve, reject) => {
+export const runAgentDevice: AgentDeviceRunner = (args, timeout, stdin) => new Promise((resolve, reject) => {
   const env = { ...process.env }
   delete env.AGENT_DEVICE_DAEMON_BASE_URL
   delete env.AGENT_DEVICE_DAEMON_AUTH_TOKEN
   env.AGENT_DEVICE_STATE_DIR ??= join(homedir(), '.tapflow-agent-device')
-  execFile('agent-device', [...args], { env, timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
+  const child = execFile('agent-device', [...args], { env, timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
     if (error && typeof error.code !== 'number') {
       const message = error.code === 'ENOENT' ? 'agent-device is not on PATH'
         : error.killed ? 'agent-device timed out' : 'agent-device could not run'
       reject(new AgentDeviceError(message, 'channel-unavailable'))
     } else resolve({ stdout, exitCode: typeof error?.code === 'number' ? error.code : 0 })
   })
+  if (stdin !== undefined) {
+    // A child that refuses the command before reading stdin can close the pipe early.
+    child.stdin?.on('error', () => {})
+    child.stdin?.end(stdin)
+  }
 })
 
 export class AgentDeviceError extends Error {
@@ -105,7 +111,9 @@ export class AgentDeviceBackend implements InteractionBackend {
   readonly capabilities = new Set<InteractionCapability>()
   private commands = new Set<string>()
   private readonly run: AgentDeviceRunner
+  private stateFlags?: Promise<readonly ['--state-dir', string, '--json']>
   private readonly flags: string[]
+  private teardown?: Promise<void>
   private boundApp?: string
   private viewport?: Viewport
   private queue: Promise<unknown> = Promise.resolve()
@@ -116,7 +124,7 @@ export class AgentDeviceBackend implements InteractionBackend {
 
   constructor(private readonly options: AgentDeviceOptions) {
     this.run = options.run ?? runAgentDevice
-    this.flags = ['--platform', 'ios', '--udid', options.udid, '--session', `tapflow-${options.udid}`, '--json']
+    this.flags = ['--platform', 'ios', '--udid', options.udid, '--session', `tapflow-${options.udid}`]
   }
 
   async probe(): Promise<void> {
@@ -127,6 +135,7 @@ export class AgentDeviceBackend implements InteractionBackend {
   }
 
   async start(): Promise<void> {
+    await this.probe()
     const data = await this.command(['capabilities'])
     if (!Array.isArray(data['availableCommands'])) throw new AgentDeviceError('agent-device capabilities unavailable', 'channel-unavailable')
     this.commands = new Set(data['availableCommands'].filter((command): command is string => typeof command === 'string'))
@@ -135,13 +144,33 @@ export class AgentDeviceBackend implements InteractionBackend {
     this.ready = true
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    return this.teardown ??= this.close()
+  }
+
+  private async close(): Promise<void> {
     this.stopped = true
     this.ready = false
     await this.queue
-    if (this.attemptedOpen || this.prepared) await this.command(['close'])
-    this.boundApp = undefined
-    this.prepared = false
+    if (!this.stateFlags) return
+    const stateFlags = await this.stateFlags
+    try {
+      if (this.attemptedOpen || this.prepared) await this.command(['close'])
+    } finally {
+      // close releases the session but keeps its iOS XCTest runner warm. Each backend owns its
+      // daemon directory so cleaning it can only retire this holder's runner and claims.
+      try {
+        const cleanup = await this.runCommand([...stateFlags, 'daemon', 'stop', '--clean'], 30_000)
+        if (cleanup['cleanupConfidence'] !== 'known') {
+          throw new AgentDeviceError('agent-device did not confirm daemon cleanup', 'channel-unavailable')
+        }
+        await rm(stateFlags[1], { recursive: true, force: true })
+      } catch (error) {
+        // A missing executable leaves the directory empty. Keep any daemon state for diagnosis.
+        await rmdir(stateFlags[1]).catch(() => {})
+        throw error
+      }
+    }
   }
 
   inputState() {
@@ -200,7 +229,20 @@ export class AgentDeviceBackend implements InteractionBackend {
   }
 
   typeText(text: string) {
-    return text.length === 0 ? 'delivered' : this.input('type', ['type', '--', text])
+    if (text.length === 0) return 'delivered'
+    return this.enqueue(async () => {
+      this.requireCommand('type')
+      await this.ensureBound()
+      // The type verb has no stdin flag. A single batch step retains append semantics and
+      // makes the CLI read the payload from the pipe instead of its arguments or a file.
+      const stdin = JSON.stringify([{ command: 'type', input: { text } }])
+      const result = await this.command(['batch', '--steps-file', '/dev/stdin', '--on-error', 'stop'], 15_000, stdin)
+      const results = result['results']
+      if (!Array.isArray(results) || results.length !== 1 || object(results[0])['ok'] !== true) {
+        throw new AgentDeviceError('agent-device could not type into the focused input', 'dispatch-failed')
+      }
+      return 'delivered' as const
+    })
   }
 
   queryUITree(): Promise<InteractionTree> {
@@ -265,9 +307,13 @@ export class AgentDeviceBackend implements InteractionBackend {
     return pending
   }
 
-  private async command(args: string[], timeout = 15_000): Promise<Record<string, unknown>> {
-    // Put selectors before the verb so a literal text argument can follow the CLI's option delimiter.
-    const result = await this.run([...this.flags, ...args], timeout)
+  private async command(args: string[], timeout = 15_000, stdin?: string): Promise<Record<string, unknown>> {
+    this.stateFlags ??= mkdtemp(join(tmpdir(), 'tapflow-ad-')).then((dir) => ['--state-dir', dir, '--json'] as const)
+    return this.runCommand([...await this.stateFlags, ...this.flags, ...args], timeout, stdin)
+  }
+
+  private async runCommand(args: string[], timeout: number, stdin?: string): Promise<Record<string, unknown>> {
+    const result = stdin === undefined ? await this.run(args, timeout) : await this.run(args, timeout, stdin)
     let raw: Record<string, unknown>
     try {
       raw = object(JSON.parse(result.stdout) as unknown)
@@ -276,7 +322,8 @@ export class AgentDeviceBackend implements InteractionBackend {
     }
     const error = object(raw['error'])
     if (raw['success'] !== true || result.exitCode !== 0) {
-      const message = typeof error['message'] === 'string' ? error['message'] : 'agent-device command failed'
+      const message = stdin !== undefined ? 'agent-device could not type into the focused input'
+        : typeof error['message'] === 'string' ? error['message'] : 'agent-device command failed'
       const reason = error['code'] === 'DEVICE_IN_USE' || error['code'] === 'SESSION_NOT_FOUND' ? 'channel-unavailable'
         : error['code'] === 'UNSUPPORTED' ? 'unsupported' : 'dispatch-failed'
       throw new AgentDeviceError(message, reason)

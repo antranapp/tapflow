@@ -37,11 +37,7 @@ export class IOSInteraction {
     })
     this.registry.register('agent-device', create, {
       platforms: ['ios'],
-      canRun: async (ctx) => {
-        if (ctx.multipanel()) return false
-        await create(ctx).probe()
-        return true
-      },
+      canRun: (ctx) => !ctx.multipanel(),
     })
     this.selection = Promise.resolve(afterRelease).then(() =>
       this.registry.resolve('ios', 'mcp', this.released ? 'native' : configured, context, warn))
