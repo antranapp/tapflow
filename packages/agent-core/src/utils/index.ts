@@ -46,3 +46,13 @@ export { DeviceListWatcher, DEVICE_REREAD_MS } from './deviceListWatcher.js'
 export type { DeviceListWatcherOptions } from './deviceListWatcher.js'
 export { hostExecutableName, findOnPath, androidSdkCandidates } from './hostBinaries.js'
 export type { FindOnPathOptions, AndroidSdkCandidateOptions } from './hostBinaries.js'
+export {
+  HelperPolicy,
+  HELPER_DESCRIPTORS,
+  IOS_NETWORK_HOOK_HELPER,
+  AUDIO_TAP_HELPER,
+  DISABLE_HELPERS_ENV,
+  defaultHelperPolicyPath,
+  helperAllowedAtStart,
+} from './helperPolicy.js'
+export type { HelperDescriptor, HelperPolicyOptions, RunningHelper } from './helperPolicy.js'

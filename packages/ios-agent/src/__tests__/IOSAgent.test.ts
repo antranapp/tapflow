@@ -113,7 +113,8 @@ import crypto from 'crypto'
 import { WebSocket, WebSocketServer } from 'ws'
 import { RelayServer, initDb, closeDb, getDb } from '@tapflowio/relay'
 import type { AppLogWatchDeps } from '../AppLogWatch.js'
-import { IOSAgent, leanSupported, streamRestartPlan } from '../IOSAgent'
+import { IOSAgent, IOS_HELPERS, leanSupported, streamRestartPlan } from '../IOSAgent'
+import { HelperPolicy, IOS_NETWORK_HOOK_HELPER, AUDIO_TAP_HELPER } from '@tapflowio/agent-core/utils'
 import type { DeviceChromeLoader, ChromeData } from '../DeviceChromeLoader'
 import { ScreenCaptureStreamer } from '../ScreenCaptureStreamer'
 import { AudioCaptureStreamer } from '../AudioCaptureStreamer'
@@ -231,6 +232,8 @@ function mockSimctl(booted: boolean | 'unknown' = false): SimctlWrapper {
     // assertion below read a state assembled from a failure nobody could see.
     setStatusBarOffline: vi.fn().mockResolvedValue(undefined),
     setSimulatorEnv: vi.fn().mockResolvedValue(undefined),
+    unsetSimulatorEnv: vi.fn().mockResolvedValue(undefined),
+    getSimulatorEnv: vi.fn().mockResolvedValue(null),
     // Every boot stands the simulator up (#910). Absent, that step threw into the rotation queue's
     // `.catch` and every boot test ran the failure path without saying so.
     rotate: vi.fn().mockResolvedValue(undefined),
@@ -6229,7 +6232,7 @@ describe('IOSAgent', () => {
       const hookDylib = path.join(dir, 'libtapflow-nethook.dylib')
       fs.writeFileSync(hookDylib, '')
       return new SimulatorNetwork(
-        { setStatusBarOffline: async () => {}, setSimulatorEnv: async () => {} },
+        { setStatusBarOffline: async () => {}, setSimulatorEnv: async () => {}, unsetSimulatorEnv: async () => {}, getSimulatorEnv: async () => null },
         {
           filterHostBinary: host,
           conditionDir: dir,
@@ -7398,6 +7401,255 @@ describe('IOSAgent', () => {
           await expect(agent.connect(url)).rejects.toThrow(/malformed|handshake/i)
         },
       )
+    })
+  })
+
+  // Optional host helpers: the network library (DYLD_INSERT_LIBRARIES) and the audio tap, each turned off per agent and
+  // applied at start. Every "off" case is paired with the default so an absence cannot pass on a path that never ran.
+  describe('helper policy (optional network library and audio tap)', () => {
+    let policyDir: string
+    beforeEach(() => {
+      policyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tapflow-ios-helpers-'))
+      MockAudioStreamer.mockClear()
+      mockLaunchAudioHelper.mockClear()
+      delete process.env.TAPFLOW_AUDIO
+    })
+    afterEach(() => { fs.rmSync(policyDir, { recursive: true, force: true }) })
+
+    const policy = (env: NodeJS.ProcessEnv = {}) =>
+      new HelperPolicy({ platform: 'ios', helpers: IOS_HELPERS, path: path.join(policyDir, 'helpers-ios.json'), env, account: 'qa' })
+    const networkOff = () => policy({ TAPFLOW_DISABLE_HELPERS: IOS_NETWORK_HOOK_HELPER })
+
+    async function session(helperPolicy: HelperPolicy, simctl = mockSimctl(true)) {
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      const agent = new IOSAgent({ intervalMs: 50, helperPolicy }, simctl)
+      await agent.connect(`ws://localhost:${port}`)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      const joined = await waitForType<SessionJoined>(browser, 'session:joined')
+      return { agent, browser, simctl, joined }
+    }
+    const boot = (browser: WebSocket, agent: IOSAgent, requestId = 'rq-helper-boot') =>
+      browser.send(JSON.stringify({ type: 'device:boot', requestId, sessionId: agent.sessionId, payload: { deviceId: 'dev-1' } }))
+    const dyldSets = (simctl: SimctlWrapper) =>
+      vi.mocked(simctl.setSimulatorEnv).mock.calls.filter(([, name]) => name === 'DYLD_INSERT_LIBRARIES')
+
+    it('default: advertises network control and the in-app reads, and a boot sets the library', async () => {
+      const { agent, browser, simctl, joined } = await session(policy())
+      expect(joined.capabilities).toEqual(expect.arrayContaining(['network-control', 'field-value', 'keyboard-state', 'helper-policy']))
+      expect(simctl.unsetSimulatorEnv).not.toHaveBeenCalled()
+      boot(browser, agent)
+      await waitForType(browser, 'device:ready')
+      expect(dyldSets(simctl).length).toBe(1)
+      agent.disconnect(); browser.close()
+    })
+
+    it('off: omits the injected capabilities, keeps the core ones, and removes the library from booted devices before registering', async () => {
+      const simctl = mockSimctl(true)
+      const { agent, browser, joined } = await session(networkOff(), simctl)
+      expect(joined.capabilities).not.toContain('network-control')
+      expect(joined.capabilities).not.toContain('field-value')
+      expect(joined.capabilities).not.toContain('keyboard-state')
+      expect(joined.capabilities).toEqual(expect.arrayContaining(['helper-policy', 'clipboard', 'full-reset']))
+      // The warm device the agent found was reconciled at start: all three variables, read back.
+      expect(simctl.unsetSimulatorEnv).toHaveBeenCalledWith('dev-1', 'DYLD_INSERT_LIBRARIES')
+      expect(simctl.unsetSimulatorEnv).toHaveBeenCalledWith('dev-1', 'TAPFLOW_TARGET_BUNDLE')
+      expect(simctl.unsetSimulatorEnv).toHaveBeenCalledWith('dev-1', 'TAPFLOW_OBSERVE_BUNDLE')
+      expect(simctl.getSimulatorEnv).toHaveBeenCalledWith('dev-1', 'DYLD_INSERT_LIBRARIES')
+      agent.disconnect(); browser.close()
+    })
+
+    it('off, cold device: no startup reconcile, and the boot never sets the library but still reaches ready with video and touch', async () => {
+      const simctl = mockSimctl(false)
+      const { agent, browser } = await session(networkOff(), simctl)
+      expect(simctl.unsetSimulatorEnv).not.toHaveBeenCalled()
+      MockTouchHelper.mockClear()
+      boot(browser, agent)
+      await waitForType(browser, 'device:ready')
+      expect(dyldSets(simctl)).toEqual([])
+      expect(simctl.unsetSimulatorEnv).toHaveBeenCalledWith('dev-1', 'DYLD_INSERT_LIBRARIES')
+      // Touch is untouched by the policy: a tap is still delivered and acknowledged.
+      await vi.waitFor(() => expect(MockTouchHelper.mock.results.length).toBeGreaterThan(0), { timeout: 1000 })
+      const done = waitForType(browser, 'input:done')
+      browser.send(JSON.stringify({ type: 'input:touch:start', sessionId: agent.sessionId, payload: { x: 0.5, y: 0.5 } }))
+      browser.send(JSON.stringify({ type: 'input:touch:end', requestId: 'rq-helper-tap', sessionId: agent.sessionId, payload: { x: 0.5, y: 0.5 } }))
+      expect((await done)['requestId']).toBe('rq-helper-tap')
+      agent.disconnect(); browser.close()
+    })
+
+    it('off: a removal that cannot be confirmed fails the boot instead of offering the device', async () => {
+      const simctl = mockSimctl(true)
+      vi.mocked(simctl.getSimulatorEnv).mockResolvedValue('/old/libtapflow-nethook.dylib')
+      const { agent, browser } = await session(networkOff(), simctl)
+      boot(browser, agent, 'rq-helper-unverified')
+      const err = await waitForType(browser, 'device:boot-error')
+      expect(err['requestId']).toBe('rq-helper-unverified')
+      expect(JSON.stringify(err)).toMatch(/could not confirm the iOS network library was removed/)
+      expect(dyldSets(simctl)).toEqual([])
+      agent.disconnect(); browser.close()
+    })
+
+    // The relay checks an `app:launch` frame's shape at its door; these cases are about the agent's own door.
+    const deliverRelay = (agent: IOSAgent, msg: Record<string, unknown>) =>
+      (agent as unknown as { handleRelayMessage: (m: unknown) => void }).handleRelayMessage(msg)
+    const captureSent = (agent: IOSAgent) => {
+      const sent: Array<Record<string, unknown>> = []
+      const internals = agent as unknown as { sendMsg: (m: unknown) => void }
+      const real = internals.sendMsg.bind(agent)
+      internals.sendMsg = (m) => { sent.push(m as Record<string, unknown>); real(m) }
+      return sent
+    }
+
+    // Review finding 1: a failed check used to leave the warm device usable through both launch paths.
+    it('off: a warm device whose removal was not confirmed is refused by both launch paths, before and after a boot', async () => {
+      const simctl = mockSimctl(true)
+      vi.mocked(simctl.getSimulatorEnv).mockResolvedValue('/old/libtapflow-nethook.dylib')
+      const { agent, browser } = await session(networkOff(), simctl)
+      const replies = captureSent(agent)
+      const launch = async (requestId: string) => {
+        deliverRelay(agent, { type: 'app:launch', requestId, sessionId: agent.sessionId, payload: { bundleId: 'com.example.app' } })
+        await vi.waitFor(() => expect(replies.find((m) => m['requestId'] === requestId)).toBeDefined(), { timeout: 1000 })
+        const reply = replies.find((m) => m['requestId'] === requestId)!
+        expect(reply['type']).toBe('app:launch-error')
+        return reply
+      }
+      expect((await launch('rq-launch-start'))['message']).toMatch(/not confirmed the iOS network library was removed/)
+      boot(browser, agent, 'rq-helper-unverified-2')
+      await waitForType(browser, 'device:boot-error')
+      expect((await launch('rq-launch-after-boot'))['message']).toMatch(/not confirmed the iOS network library was removed/)
+      await expect(agent.launchApp('com.example.app')).rejects.toThrow(/not confirmed the iOS network library was removed/)
+      expect(simctl.launchApp).not.toHaveBeenCalled()
+      // A URL starts whatever app handles it: both URL entry points are refused the same way (follow-up finding 3).
+      deliverRelay(agent, { type: 'open-url', requestId: 'rq-url-blocked', sessionId: agent.sessionId, payload: { url: 'myapp://home' } })
+      await vi.waitFor(() => expect(replies.find((m) => m['requestId'] === 'rq-url-blocked')).toBeDefined(), { timeout: 1000 })
+      const urlReply = replies.find((m) => m['requestId'] === 'rq-url-blocked')!
+      expect(urlReply['type']).toBe('open-url:error')
+      expect(urlReply['message']).toMatch(/not confirmed the iOS network library was removed/)
+      await expect(agent.openUrl('myapp://home')).rejects.toThrow(/not confirmed the iOS network library was removed/)
+      expect(simctl.openUrl).not.toHaveBeenCalled()
+      agent.disconnect(); browser.close()
+    })
+
+    it('off: a confirmed removal lets the launch through (the control for the refusal above)', async () => {
+      const simctl = mockSimctl(true)
+      const { agent, browser } = await session(networkOff(), simctl)
+      boot(browser, agent)
+      await waitForType(browser, 'device:ready')
+      const replies = captureSent(agent)
+      deliverRelay(agent, { type: 'app:launch', requestId: 'rq-launch-ok', sessionId: agent.sessionId, payload: { bundleId: 'com.example.app' } })
+      await vi.waitFor(() => expect(replies.find((m) => m['requestId'] === 'rq-launch-ok')?.['type']).toBe('app:launch-done'), { timeout: 2000 })
+      expect(simctl.launchApp).toHaveBeenCalledWith('dev-1', 'com.example.app', undefined)
+      await agent.launchApp('com.example.app')
+      expect(simctl.launchApp).toHaveBeenCalledTimes(2)
+      deliverRelay(agent, { type: 'open-url', requestId: 'rq-url-ok', sessionId: agent.sessionId, payload: { url: 'myapp://home' } })
+      await vi.waitFor(() => expect(replies.find((m) => m['requestId'] === 'rq-url-ok')?.['type']).toBe('open-url:done'), { timeout: 2000 })
+      await agent.openUrl('myapp://home')
+      expect(simctl.openUrl).toHaveBeenCalledTimes(2)
+      agent.disconnect(); browser.close()
+    })
+
+    // Follow-up finding 2: a filter rule the cleanup could not remove is reported even when the library is gone,
+    // and it does not keep the device out of use.
+    it('off: a filter rule cleanup failure is warned at start and at boot, apart from the library, and the device stays usable', async () => {
+      const reconcile = vi.spyOn(SimulatorNetwork.prototype, 'reconcileDisabled')
+        .mockResolvedValue({ verified: true, failures: [], rule: { kind: 'failed', message: 'the running network filter still blocks this simulator: X' } })
+      const warn = vi.spyOn(console, 'warn')
+      try {
+        const { agent, browser } = await session(networkOff())
+        const ruleWarnings = () => warn.mock.calls.filter((c) => c.join(' ').includes('still blocks this simulator: X'))
+        expect(ruleWarnings().length).toBe(1)
+        boot(browser, agent)
+        await waitForType(browser, 'device:ready')
+        expect(ruleWarnings().length).toBe(2)
+        await agent.launchApp('com.example.app')
+        agent.disconnect(); browser.close()
+      } finally { reconcile.mockRestore(); warn.mockRestore() }
+    })
+
+    it('off: a rule that was removed or never named the device warns nothing (the control for the warning above)', async () => {
+      const reconcile = vi.spyOn(SimulatorNetwork.prototype, 'reconcileDisabled')
+        .mockResolvedValue({ verified: true, failures: [], rule: { kind: 'removed' } })
+      const warn = vi.spyOn(console, 'warn')
+      try {
+        const { agent, browser } = await session(networkOff())
+        boot(browser, agent)
+        await waitForType(browser, 'device:ready')
+        expect(warn.mock.calls.filter((c) => c.join(' ').includes('network filter'))).toEqual([])
+        expect(reconcile).toHaveBeenCalledTimes(2)
+        agent.disconnect(); browser.close()
+      } finally { reconcile.mockRestore(); warn.mockRestore() }
+    })
+
+    it('off: network on/off answers an error naming the setting, and the in-app reads answer unknown', async () => {
+      const { agent, browser } = await session(networkOff())
+      boot(browser, agent)
+      await waitForType(browser, 'device:ready')
+      browser.send(JSON.stringify({ type: 'network:set', requestId: 'rq-helper-net', sessionId: agent.sessionId, payload: { offline: true } }))
+      const err = await waitForType(browser, 'network:error')
+      expect(err['requestId']).toBe('rq-helper-net')
+      expect(err['message']).toMatch(/ios-network-hook/)
+      const read = vi.spyOn(AppObserver.prototype, 'read')
+      const internals = agent as unknown as { handleRelayMessage: (m: unknown) => void; sendMsg: (m: unknown) => void }
+      const sent: Array<Record<string, unknown>> = []
+      const real = internals.sendMsg.bind(agent)
+      internals.sendMsg = (m) => { sent.push(m as Record<string, unknown>); real(m) }
+      internals.handleRelayMessage({ type: 'ui:field:request', sessionId: agent.sessionId, requestId: 'rq-hf' })
+      internals.handleRelayMessage({ type: 'ui:keyboard:request', sessionId: agent.sessionId, requestId: 'rq-hk' })
+      await vi.waitFor(() => expect(sent.filter((m) => String(m['type']).startsWith('ui:')).length).toBe(2), { timeout: 1000 })
+      expect(sent.find((m) => m['type'] === 'ui:field:response')).toMatchObject({ field: null, reason: 'failed' })
+      expect(sent.find((m) => m['type'] === 'ui:keyboard:response')).toMatchObject({ keyboard: { shown: null } })
+      expect(read).not.toHaveBeenCalled()
+      read.mockRestore()
+      agent.disconnect(); browser.close()
+    })
+
+    it('audio tap off: the boot launches no helper and builds no streamer (the default launches one, above)', async () => {
+      const { agent, browser } = await session(policy({ TAPFLOW_DISABLE_HELPERS: AUDIO_TAP_HELPER }))
+      boot(browser, agent)
+      await waitForType(browser, 'device:ready')
+      await new Promise((r) => setTimeout(r, 30))
+      expect(mockLaunchAudioHelper).not.toHaveBeenCalled()
+      expect(MockAudioStreamer).not.toHaveBeenCalled()
+      agent.disconnect(); browser.close()
+    })
+
+    it('audio tap saved off: the same, read from the saved file at start', async () => {
+      await policy().save({ [AUDIO_TAP_HELPER]: false })
+      const { agent, browser } = await session(policy())
+      boot(browser, agent)
+      await waitForType(browser, 'device:ready')
+      await new Promise((r) => setTimeout(r, 30))
+      expect(mockLaunchAudioHelper).not.toHaveBeenCalled()
+      agent.disconnect(); browser.close()
+    })
+
+    it('answers a sessionless agent:helpers:request on the socket it came from, saving for the next start only', async () => {
+      const replies: Array<Record<string, unknown>> = []
+      const wss = new WebSocketServer({ port: 0 })
+      await new Promise<void>((r) => wss.once('listening', r))
+      const wssPort = (wss.address() as { port: number }).port
+      wss.on('connection', (sock) => {
+        sock.on('message', (data) => {
+          const msg = JSON.parse(data.toString()) as Record<string, unknown>
+          if (msg['type'] === 'agent:register') {
+            sock.send(JSON.stringify({ type: 'agent:registered', registeredSessions: [], features: [] }))
+            sock.send(JSON.stringify({ type: 'agent:helpers:request', requestId: 'h1', set: { [IOS_NETWORK_HOOK_HELPER]: false } }))
+          } else if (msg['type'] === 'agent:helpers:response') replies.push(msg)
+        })
+      })
+      const p = policy()
+      const agent = new IOSAgent({ helperPolicy: p }, mockSimctl(false))
+      try {
+        await agent.connect(`ws://127.0.0.1:${wssPort}`)
+        await vi.waitFor(() => expect(replies.length).toBe(1), { timeout: 2000 })
+        expect(replies[0]).toMatchObject({ requestId: 'h1', scope: { platform: 'ios', account: 'qa' } })
+        expect((replies[0]['helpers'] as Array<Record<string, unknown>>).find((h) => h['id'] === IOS_NETWORK_HOOK_HELPER))
+          .toMatchObject({ saved: false, running: true, runningSource: 'default' })
+        expect(p.isEnabled(IOS_NETWORK_HOOK_HELPER)).toBe(true)
+      } finally {
+        agent.disconnect()
+        await new Promise<void>((r) => wss.close(() => r()))
+      }
     })
   })
 

@@ -1239,6 +1239,39 @@ it back, 23–27 requests getting through each time. `SimulatorNetwork` watches 
 file while anything is offline and reports `enforcement-lost` — the one reason that invalidates work
 already done, so the dashboard interrupts rather than re-colours.
 
+#### An admin can turn the library off, and it applies at the agent's next start
+
+`HelperPolicy` (agent-core) holds `ios-network-hook` and `audio-tap`, read once in the constructor; a change saved over
+`agent:helpers:request` applies only after a restart, so nothing here undoes or re-applies anything live. With the library
+off, `SimulatorNetwork` is built with `injection: false`: `arm` never sets `DYLD_INSERT_LIBRARIES` and runs
+`reconcileDisabled` instead, the one serialized path that clears the condition, verdict, filter rule, observer
+directory and all three variables, **each step attempted whatever the others did**, then reads `DYLD_INSERT_LIBRARIES`
+back. A read that fails or still finds it is not verified, and a boot that is not verified ends as `device:boot-error`.
+`connectOnce` runs the same reconcile for every booted device before registering. **It cannot reach a process already
+running**: dyld read the variable when that process started, so only a relaunch or a reboot clears it, and the admin
+page says so. **A launch is refused on a device whose removal was not read back** since it last came up (`injectionCleared`), on
+the wire's `app:launch` and `open-url` and on the public `launchApp` and `openUrl` alike (a URL starts whatever app
+handles it): a warm simulator left armed by an earlier agent stays out of use until a boot verifies it. The
+`launchctl` reads and removals are bounded (`LAUNCHCTL_ENV_TIMEOUT_MS`), so a hung one fails the removal rather than
+the agent's start.
+
+**The filter rule is cleaned up without ever running the host to look** (`removeStaleRule`). `--confirm` is not used:
+a host older than it reads any word it does not know as a rule write, and every rule write switches the filter on, so
+the look itself could turn on a filter an operator switched off. The provider's state file is the only read. A fresh
+one naming the device means the filter is running and enforcing it; then, and only through a host whose
+`CFBundleVersion` is at least `MIN_DELTA_FILTER_HOST_VERSION` (8b59e007, the first to take `--remove` as a delta and
+refuse unknown words), `--remove` is written and the removal waited for in the state file up to the confirmation
+deadline. An older host, or one whose version cannot be read, is never run. A stale or missing file means the filter is
+stopped, and a rule it still holds is left in its configuration: it drops nothing until something turns the filter on,
+and an enabled agent's next boot of that device rewrites it. The outcome is `InjectionRemoval.rule`, kept out of
+`failures` and `verified` on purpose: a rule left on a running filter blocks the device's traffic but is not the
+library, so it is warned at start and at boot and does not refuse the device. **One race is left**: no host mode
+writes the rule without enabling the filter, so an operator's `--off` that lands between the read and the write is
+undone. Closing it needs a host change.
+The agent drops `network-control`, `field-value` and `keyboard-state` from its capabilities and answers
+direct requests the way an agent without them would. The audio tap off gates `audioEnabled()`, so `launchAudioHelper`
+is never reached.
+
 #### Three things that will bite
 
 - **`booted` on `DeviceState` is a cache, not the truth.** `initDeviceStates` clears it on

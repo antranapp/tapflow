@@ -269,6 +269,16 @@ Device prefs and favourites (`api/devicePrefs.ts`, migration 021) are laid over 
 `withDevicePrefs`, keyed by `SessionInfo.agentKey` (`agentId ?? agentName`) and the device id. **Nothing is removed
 from the listing**: an MCP client and the lease read the same one, and a hidden device must stay usable to them.
 
+### An agent's helper settings (`api/agentHelpers.ts`)
+
+`GET`/`PUT /api/v1/agents/:agentKey/:platform/helpers`, Admin only. The relay keeps nothing: the policy is a file the agent
+owns on its Mac, so each call is one `agent:helpers:request` to `latestAgentSocket` for exactly that key and platform,
+and the reply is taken only from the socket it went to (`AgentHelperBroker.accept`). No socket is 404; a closed one or one
+without `helper-policy` is 409; silence is 504 after 10 s; a close mid-request is 502. A refused save (an id the agent does
+not enforce) is the agent's `error`, answered 422. `GET /api/v1/agents/helpers` lists the agents an Admin can open, read
+from `latestAgentSocket` (open, naming `helper-policy`) and not from the device list, which is built from devices and so
+never shows an agent that has none.
+
 ### App log routing (#153)
 
 `app:log` is accepted only from the session's own agent socket and is sent only to its current holder. It is not

@@ -155,7 +155,29 @@ These variables are set on the **agent** (`tapflow agent start` or `tapflow star
 | `TAPFLOW_ANDROID_BACKEND` | by device | `grpc` or `scrcpy` (the fallback). When unset, emulators use gRPC. |
 | `TAPFLOW_ANDROID_GRPC_PORT` | `8554` | First port tried for the gRPC port of an emulator tapflow boots. The first free port from here, stepping by 2, is used. |
 | `TAPFLOW_AUDIO` | on | `off` turns device audio streaming off. See [Audio](/testing/audio). |
+| `TAPFLOW_DISABLE_HELPERS` | empty | Comma-separated helper ids (`ios-network-hook`, `audio-tap`) this agent runs with off, whatever an Admin saved. See [Optional host helpers](#optional-host-helpers). |
 | `TAPFLOW_ALLOW_DISPLAY_SLEEP` | empty | Any non-empty value, such as `1`, lets the display of the Mac that runs the devices sleep while the agent runs. System sleep is still prevented. See [Agents](/operate/agents#host-display-and-sleep). |
+
+## Optional host helpers (agent) {#optional-host-helpers}
+
+Two parts of an agent start extra code on the Mac. A Mac whose security policy forbids either can run the agent with it off:
+
+| Helper id | What it is | What stops working while it is off |
+|-----------|------------|------------------------------------|
+| `ios-network-hook` | The network library the iOS agent loads into every simulator process with `DYLD_INSERT_LIBRARIES` | Network on/off for iOS simulators, and Flow Capture's field values, soft-keyboard position and in-app touch reports. Video, touch, typing, installs and launches keep working. |
+| `audio-tap` | The `audiotap-helper.app` the agents open | iOS: simulator audio in the browser. Android: muting the emulator on this Mac. The emulator's audio still reaches the browser, and it also plays on the Mac. |
+
+An Admin turns each one on or off under **Mac Resources → Optional helpers**, per platform agent. The setting is saved by that agent, in `~/.tapflow/helpers-ios.json` or `~/.tapflow/helpers-android.json` for the macOS account the agent runs as, and it applies when that agent next starts. The page shows the saved value next to the one the agent is running with, and says which agent to restart.
+
+To force a helper off on one Mac whatever is saved, start the agent with a comma-separated list:
+
+```bash
+TAPFLOW_DISABLE_HELPERS=ios-network-hook,audio-tap tapflow agent start
+```
+
+`TAPFLOW_AUDIO=off` keeps doing what it did before and also counts as `audio-tap` off. With neither the file nor the variable, both helpers are on, as in earlier versions. A file that exists but cannot be read turns both off until an Admin saves again.
+
+With `ios-network-hook` off, the iOS agent removes the library's variables from each simulator it finds running and from each one it boots, and refuses a boot when it cannot confirm the removal. Apps a simulator started before that keep the library until they are relaunched, so shut a simulator down and boot it again from tapflow after you turn the helper off.
 
 ## Lean mode (agent)
 

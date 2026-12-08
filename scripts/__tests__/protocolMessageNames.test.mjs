@@ -191,9 +191,10 @@ describe('protocol message interfaces', () => {
     // session's holder. 106 adds the app log watch: `AppLogsWatch`, `AppLogsUnwatch` (relay → agent) and `AppLogRun`, a
     // run boundary in a watch's stream. 110 with MCP Flow Capture's observation (L6a): `CaptureObserve` (browser →
     // relay → agent), and the relay's `CaptureObserveDone`, `CaptureObserveError` and `CaptureObservation`. 111 with
-    // `RunnerRefused`, the relay's answer to a runner-role socket sending what its role does not allow.
-    // 112 adds `InteractionHolder`, the relay telling an agent whether the session has an MCP holder.
-    expect(messages.size).toBe(112)
+    // `RunnerRefused`, the relay's answer to a runner-role socket sending what its role does not allow. 113 with the
+    // optional host helpers: `AgentHelpersRequest` and `AgentHelpersResponse`, an admin's read or save relayed to one agent.
+    // 114 adds `InteractionHolder`, the relay telling an agent whether the session has an MCP holder.
+    expect(messages.size).toBe(114)
     // `InputKey` predates L1 and has always been named; it must be in here too.
     expect(messages.has('InputKey')).toBe(true)
   })

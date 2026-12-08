@@ -145,7 +145,7 @@ vi.mock('../emulator/EmulatorVideo', () => ({
 import { WebSocket, WebSocketServer } from 'ws'
 import { RelayServer, initDb, closeDb } from '@tapflowio/relay'
 import { hasEnvelope, readEnvelopeFlags, CODEC_H264, CODEC_JPEG } from '@tapflowio/agent-core/utils'
-import { AndroidAgent, pickAndroidBackend, parseSpsFromNal, toNaturalPoint } from '../AndroidAgent'
+import { AndroidAgent, ANDROID_HELPERS, pickAndroidBackend, parseSpsFromNal, toNaturalPoint } from '../AndroidAgent'
 import { isPosturable, SHUTDOWN_NO_SESSION_STATE } from '@tapflowio/agent-core'
 import type { SkinRotation } from '../emulator/EmulatorGrpcClient'
 import { AdbWrapper, DumpNoXmlError, StorageFullError } from '../AdbWrapper'
@@ -154,6 +154,7 @@ import { EmulatorVideo } from '../emulator/EmulatorVideo'
 import { EmulatorGrpcClient } from '../emulator/EmulatorGrpcClient'
 import { findEmulatorPid, probeEmulator, stopEmulatorProcess } from '../EmulatorLauncher'
 import { isAudioSupported, launchMuteOnlyTap } from '@tapflowio/audiotap-helper'
+import { HelperPolicy, AUDIO_TAP_HELPER } from '@tapflowio/agent-core/utils'
 import type { ScrcpyControl } from '../scrcpy/ScrcpyControl'
 import type { ScrcpyFrame } from '../scrcpy/ScrcpyVideo'
 import type { AdbRunner } from '../adb'
@@ -5212,13 +5213,123 @@ describe('AndroidAgent', () => {
       vi.mocked(isAudioSupported).mockReturnValue(true)
       vi.mocked(findEmulatorPid).mockReturnValue(9999)
       vi.mocked(launchMuteOnlyTap).mockClear()
+      const kill = vi.spyOn(AndroidAgent.prototype as unknown as { killMuteHelper: (pid: number) => Promise<void> }, 'killMuteHelper')
       await bootDevice()
       await vi.waitFor(() => expect(vi.mocked(launchMuteOnlyTap)).toHaveBeenCalledTimes(1))
+      // The control for the leftover stop below: with the helper on, the boot's own mute is not stopped.
+      expect(kill).not.toHaveBeenCalled()
+      kill.mockRestore()
       const [appPath, pids] = vi.mocked(launchMuteOnlyTap).mock.calls[0]
       expect(appPath).toBe('/fake/audiotap-helper.app')
       expect(pids).toEqual([9999])
       vi.mocked(isAudioSupported).mockReturnValue(false) // restore for the other tests
       vi.mocked(findEmulatorPid).mockReturnValue(null)
+    })
+
+    // The mute runs the shared audio tap helper; turning `audio-tap` off stops that process and nothing else. The
+    // browser's audio is the emulator's own gRPC stream, kept under its existing conditions.
+    it('host-mute: audio-tap off launches no helper, and the gRPC audio stream still opens', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tapflow-android-helpers-'))
+      try {
+        agent.disconnect()
+        agent = new AndroidAgent({
+          helperPolicy: new HelperPolicy({ platform: 'android', helpers: ANDROID_HELPERS, path: path.join(dir, 'helpers-android.json'), env: { TAPFLOW_DISABLE_HELPERS: AUDIO_TAP_HELPER } }),
+        }, adb)
+        await agent.connect(`ws://localhost:${port}`)
+        vi.mocked(isAudioSupported).mockReturnValue(true)
+        vi.mocked(findEmulatorPid).mockReturnValue(9999)
+        vi.mocked(launchMuteOnlyTap).mockClear()
+        // Review finding 5: a mute an earlier agent left on this warm emulator is stopped, by its exact qemu pid.
+        const kill = vi.spyOn(AndroidAgent.prototype as unknown as { killMuteHelper: (pid: number) => Promise<void> }, 'killMuteHelper')
+          .mockResolvedValue(undefined)
+        await bootDevice()
+        await vi.waitFor(() => expect(kill).toHaveBeenCalledWith(9999), { timeout: 1000 })
+        kill.mockRestore()
+        await vi.waitFor(() => expect(getState().grpcClient).not.toBeNull(), { timeout: 1000 })
+        await vi.waitFor(() => expect((getState().grpcClient as { streamAudio: ReturnType<typeof vi.fn> }).streamAudio).toHaveBeenCalled(), { timeout: 1000 })
+        await new Promise((r) => setTimeout(r, 30))
+        expect(vi.mocked(launchMuteOnlyTap)).not.toHaveBeenCalled()
+      } finally {
+        vi.mocked(isAudioSupported).mockReturnValue(false)
+        vi.mocked(findEmulatorPid).mockReturnValue(null)
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+    })
+
+    // Follow-up finding 4: the leftover is stopped where a warm emulator is adopted, before any backend is chosen, so
+    // neither the scrcpy backend nor `TAPFLOW_AUDIO=off` skips it; the policy on stops nothing, under either.
+    describe('a mute left on a warm emulator, stopped at adoption', () => {
+      const withPolicy = async (off: boolean, run: (kill: ReturnType<typeof vi.fn>) => Promise<void>) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tapflow-android-helpers-'))
+        const kill = vi.spyOn(AndroidAgent.prototype as unknown as { killMuteHelper: (pid: number) => Promise<void> }, 'killMuteHelper')
+          .mockResolvedValue(undefined)
+        try {
+          agent.disconnect()
+          agent = new AndroidAgent({
+            helperPolicy: new HelperPolicy({ platform: 'android', helpers: ANDROID_HELPERS, path: path.join(dir, 'helpers-android.json'), env: off ? { TAPFLOW_DISABLE_HELPERS: AUDIO_TAP_HELPER } : {} }),
+          }, adb)
+          await agent.connect(`ws://localhost:${port}`)
+          vi.mocked(isAudioSupported).mockReturnValue(true)
+          vi.mocked(findEmulatorPid).mockReturnValue(9999)
+          vi.mocked(launchMuteOnlyTap).mockClear()
+          await run(kill as unknown as ReturnType<typeof vi.fn>)
+        } finally {
+          kill.mockRestore()
+          delete process.env.TAPFLOW_AUDIO
+          vi.mocked(isAudioSupported).mockReturnValue(false)
+          vi.mocked(findEmulatorPid).mockReturnValue(null)
+          fs.rmSync(dir, { recursive: true, force: true })
+        }
+      }
+
+      it('TAPFLOW_AUDIO=off: stopped, and the gRPC video stream comes up without audio', async () => {
+        await withPolicy(true, async (kill) => {
+          process.env.TAPFLOW_AUDIO = 'off'
+          await bootDevice()
+          await vi.waitFor(() => expect(getState().grpcClient).not.toBeNull(), { timeout: 1000 })
+          expect(kill).toHaveBeenCalledWith(9999)
+          expect((getState().grpcClient as { streamAudio: ReturnType<typeof vi.fn> }).streamAudio).not.toHaveBeenCalled()
+          expect(vi.mocked(launchMuteOnlyTap)).not.toHaveBeenCalled()
+        })
+      })
+
+      it('scrcpy fallback: stopped, and scrcpy streams', async () => {
+        await withPolicy(true, async (kill) => {
+          grpcStartError = new Error('emulator -grpc not available')
+          await bootDevice()
+          await vi.waitFor(() => expect(getState().scrcpySession).not.toBeNull(), { timeout: 1000 })
+          expect(kill).toHaveBeenCalledWith(9999)
+          expect(vi.mocked(launchMuteOnlyTap)).not.toHaveBeenCalled()
+        })
+      })
+
+      it('policy on, TAPFLOW_AUDIO=off: nothing is stopped (the control for the first above)', async () => {
+        await withPolicy(false, async (kill) => {
+          process.env.TAPFLOW_AUDIO = 'off'
+          await bootDevice()
+          await vi.waitFor(() => expect(getState().grpcClient).not.toBeNull(), { timeout: 1000 })
+          expect(kill).not.toHaveBeenCalled()
+        })
+      })
+
+      it('policy on, scrcpy fallback: nothing is stopped (the control for the second above)', async () => {
+        await withPolicy(false, async (kill) => {
+          grpcStartError = new Error('emulator -grpc not available')
+          await bootDevice()
+          await vi.waitFor(() => expect(getState().scrcpySession).not.toBeNull(), { timeout: 1000 })
+          expect(kill).not.toHaveBeenCalled()
+        })
+      })
+    })
+
+    it('advertises helper-policy and answers a sessionless agent:helpers:request scoped to android', async () => {
+      browser = new WebSocket(`ws://localhost:${port}`)
+      await waitForOpen(browser)
+      browser.send(JSON.stringify({ type: 'session:start', sessionId: agent.sessionId }))
+      const joined = await waitForType<SessionJoined>(browser, 'session:joined')
+      expect(joined.capabilities).toContain('helper-policy')
+      // Neither of iOS's injected capabilities is affected on Android.
+      expect(joined.capabilities).toEqual(expect.arrayContaining(['network-control', 'field-value', 'keyboard-state']))
     })
 
     it('host-mute: skipped below macOS 14.2 (falls back to the Mac volume)', async () => {

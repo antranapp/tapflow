@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { getKnownAgents, getResourceHistory, queryKeys } from '@/lib/queries'
+import { getAgentHelperTargets, getKnownAgents, getResourceHistory, queryKeys } from '@/lib/queries'
 import { useRelay } from '@/hooks/useRelay'
 import { useBreadcrumb } from '@/hooks/useBreadcrumb'
 import { useDocumentVisible } from '@/hooks/useDocumentVisible'
@@ -30,6 +30,8 @@ import {
   type Range,
 } from '@/lib/resource-chart'
 import type { BrowserInbound, SessionInfo } from '@/lib/types'
+import { useAuth } from '@/hooks/useAuth'
+import { AgentHelpersCard } from '@/components/macs/AgentHelpersCard'
 
 type ChartConfig = Record<string, { label: string; color: string }>
 
@@ -39,6 +41,9 @@ const chartConfig = {
 } satisfies ChartConfig
 
 const RANGE_LABELS: Record<Range, string> = { '1h': '1h', '6h': '6h', '24h': '24h', '7d': '7d' }
+
+/** How often the live lists (sessions, and an Admin's helper targets) are asked again. */
+const LIVE_REFRESH_MS = 10_000
 
 export function MacResources() {
   const [sessions, setSessions] = useState<SessionInfo[]>([])
@@ -66,7 +71,7 @@ export function MacResources() {
   useEffect(() => {
     if (!connected) return
     send({ type: 'agents:list' })
-    const id = setInterval(() => send({ type: 'agents:list' }), 10_000)
+    const id = setInterval(() => send({ type: 'agents:list' }), LIVE_REFRESH_MS)
     return () => clearInterval(id)
   }, [connected, send])
 
@@ -76,7 +81,18 @@ export function MacResources() {
   const agentsQuery = useQuery({ queryKey: queryKeys.agents, queryFn: getKnownAgents, refetchOnWindowFocus: false })
   const knownAgents = agentsQuery.data ?? []
 
-  const connectedNames = sessions.map((s) => s.agentName).filter(Boolean) as string[]
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'Admin'
+  // On the session list's cadence: an agent with no devices appears and leaves only here.
+  const helperTargets = useQuery({
+    queryKey: queryKeys.agentHelperTargets, queryFn: getAgentHelperTargets, enabled: isAdmin, refetchInterval: LIVE_REFRESH_MS,
+  })
+
+  // A Mac whose agents have no device yet is still connected, and an Admin may need to reach its settings.
+  const connectedNames = [
+    ...sessions.map((s) => s.agentName).filter(Boolean) as string[],
+    ...(helperTargets.data ?? []).map((a) => a.agentName),
+  ]
   const allAgents = [...new Set([...connectedNames, ...knownAgents])]
   const connectedSet = new Set(connectedNames)
 
@@ -155,6 +171,12 @@ export function MacResources() {
     mem: roundPercent(p.mem_percent),
   }))
   const head = selectedAgent ? liveHeadFor(sessions, selectedAgent, now) : null
+
+  // The selected Mac's platform agents that take helper settings, one card each. Admin only: the relay refuses the
+  // rest. Listed by the relay from the agents' own sockets, so an agent with no devices still has its card.
+  const helperAgents = isAdmin && selectedAgent
+    ? (helperTargets.data ?? []).filter((a) => a.agentName === selectedAgent)
+    : []
 
   return (
     <div className="flex h-full min-h-0">
@@ -241,6 +263,15 @@ export function MacResources() {
                 <ChartCard title="CPU %" color="cpu" data={chartData} dataKey="cpu" range={range} now={now} live={head?.cpu ?? null} />
                 <ChartCard title="RAM %" color="mem" data={chartData} dataKey="mem" range={range} now={now} live={head?.mem ?? null} />
               </div>
+            )}
+
+            {helperAgents.length > 0 && (
+              <section aria-labelledby="helpers-heading" className="flex flex-col gap-3">
+                <h2 id="helpers-heading" className="text-base font-semibold">Optional helpers</h2>
+                {helperAgents.map((a) => (
+                  <AgentHelpersCard key={`${a.agentKey}-${a.platform}`} agentKey={a.agentKey} platform={a.platform} agentName={selectedAgent} />
+                ))}
+              </section>
             )}
           </div>
         )}

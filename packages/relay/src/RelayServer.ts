@@ -22,6 +22,7 @@ import { directionOf, parseInbound, readyFacts } from '@tapflowio/protocol/valid
 import { compactLaunchOptions, launchOptionsProblem } from '@tapflowio/protocol/launch'
 import type { ParsedInbound, ParseFailure, ParseResult } from '@tapflowio/protocol/validate'
 import { Router, json, readBodyLimited } from './router.js'
+import { AgentHelperBroker, agentHelpersHandler, agentHelperTargetsHandler, type HelperAgentSummary } from './api/agentHelpers.js'
 import { readReachTargets, REACH_BODY_MAX_BYTES, REACH_MS_PER_TARGET } from './lib/reach.js'
 import {
   requireViewAuth, requireAuth, getAuth, verifyPat, touchPat, findPat, findUser,
@@ -515,6 +516,8 @@ export class RelayServer {
   private readonly buildTickets = new BuildTicketStore()
   /** Flow Capture (#1125): each person's setting, and the steps kept for them in memory. */
   private readonly flowCapturePref = new FlowCapturePreference()
+  /** An admin's request for an agent's helper settings, carried to that one socket (`api/agentHelpers.ts`). */
+  private readonly helperBroker = new AgentHelperBroker((ws, msg) => this.sendTo(ws, msg))
   private readonly captures = new CaptureStore({
     isEnabled: (user) => this.flowCapturePref.isEnabled(user),
     chromeOf: (sessionId) => this.sessions.get(sessionId)?.chromeData,
@@ -833,6 +836,26 @@ export class RelayServer {
     // agent resources
     this.router.get('/api/v1/agents', handleListAgents)
     this.router.get('/api/v1/agents/:name/resources', handleGetAgentResources)
+    // Admin only. Routed to the socket that registered last for exactly this identity and platform: the same key
+    // `agent:devices` is taken by, so a stale socket of a restarted agent is never asked.
+    const helperTarget = (agentKey: string, platform: string) => {
+      const ws = this.latestAgentSocket.get(`${agentKey}\u0000${platform}`)
+      return ws ? { ws, capabilities: this.agentIdentities.get(ws)?.agentCapabilities } : undefined
+    }
+    this.router.get('/api/v1/agents/:agentKey/:platform/helpers', agentHelpersHandler(this.helperBroker, helperTarget, 'GET'))
+    this.router.put('/api/v1/agents/:agentKey/:platform/helpers', agentHelpersHandler(this.helperBroker, helperTarget, 'PUT'))
+    // The cards' list comes from the registered sockets, not the device list: an agent with no devices still has
+    // settings an Admin may need to change.
+    this.router.get('/api/v1/agents/helpers', agentHelperTargetsHandler(() => {
+      const out: HelperAgentSummary[] = []
+      for (const [key, ws] of this.latestAgentSocket) {
+        const agent = this.agentIdentities.get(ws)
+        if (ws.readyState !== WebSocket.OPEN || !agent || !hasCapability(agent.agentCapabilities, 'helper-policy')) continue
+        const [agentKey = '', platform = ''] = key.split('\u0000')
+        out.push({ agentKey, agentName: agent.agentName || agentKey, platform })
+      }
+      return out
+    }))
 
     // screenshot
     this.router.get('/api/v1/sessions/:sessionId/screenshot',
@@ -944,6 +967,7 @@ export class RelayServer {
     if (this.flushResourcesTimer) { clearInterval(this.flushResourcesTimer); this.flushResourcesTimer = null }
     if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null }
     this.releaseStallWatch?.(); this.releaseStallWatch = null
+    this.helperBroker.stop()
     // `unref()` would not do: the test runner's process outlives the server, so an un-cleared hold
     // still fires — against a server that has already stopped.
     this.stopping = true
@@ -1806,6 +1830,7 @@ export class RelayServer {
       case 'agent:resources':    this.handleAgentResources(ws, msg); break
       case 'agent:register':     this.handleAgentRegister(ws, msg); break
       case 'agent:devices':      this.handleAgentDevices(ws, msg); break
+      case 'agent:helpers:response': this.helperBroker.accept(ws, msg); break
       case 'screenshot:done':    this.handleScreenshotDone(msg); break
       case 'screenshot:error':   this.handleScreenshotError(msg); break
       case 'ui:tree:response':   this.handleUITreeResponse(msg); break

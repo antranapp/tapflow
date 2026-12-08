@@ -147,6 +147,8 @@ describe('SimulatorNetwork', () => {
   let simctl: {
     setStatusBarOffline: (udid: string, offline: boolean) => Promise<void>
     setSimulatorEnv: (udid: string, name: string, value: string) => Promise<void>
+    unsetSimulatorEnv: (udid: string, name: string) => Promise<void>
+    getSimulatorEnv: (udid: string, name: string) => Promise<string | null>
   }
 
   /**
@@ -202,6 +204,8 @@ describe('SimulatorNetwork', () => {
       setSimulatorEnv: vi.fn(async (udid: string, name: string, value: string) => {
         env.push(`${udid}:${name}=${value}`)
       }),
+      unsetSimulatorEnv: vi.fn(async () => {}),
+      getSimulatorEnv: vi.fn(async () => null),
       setStatusBarOffline: vi.fn(async (udid: string, offline: boolean) => {
         // Appended to the same log as the filter rule so the ORDER between layers is observable —
         // that ordering is this class's actual contract, not an implementation detail.
