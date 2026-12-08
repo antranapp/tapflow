@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { SimctlWrapper, isDeviceMissingError } from '../SimctlWrapper'
+import { SimctlWrapper, isDeviceMissingError, LAUNCHCTL_ENV_TIMEOUT_MS } from '../SimctlWrapper'
 import type { SimctlRunner, SimctlExecOpts } from '../simctl'
 
 vi.mock('child_process', () => ({
@@ -85,6 +85,27 @@ describe('SimctlWrapper', () => {
       await expect(new SimctlWrapper(mockRunner({ list: types }), read).typePanels('DUO')).rejects.toThrow('plutil timed out')
       // A type that is not there is an answer, not a failure.
       await expect(new SimctlWrapper(mockRunner({ list: types }), read).typePanels('OTHER')).resolves.toEqual([])
+    })
+  })
+
+  // The network library's removal runs before the agent registers and inside a boot, so a hung launchctl must end.
+  describe('launchctl environment reads and removals', () => {
+    it('bounds getenv and unsetenv, and reads an empty line as not set', async () => {
+      const runner = mockRunner({ spawn: '\n' })
+      const simctl = new SimctlWrapper(runner)
+      await simctl.unsetSimulatorEnv('UDID', 'DYLD_INSERT_LIBRARIES')
+      expect(await simctl.getSimulatorEnv('UDID', 'DYLD_INSERT_LIBRARIES')).toBeNull()
+      expect(runner.exec).not.toHaveBeenCalled()
+      expect(vi.mocked(runner.execWithOpts).mock.calls).toEqual([
+        [{ timeoutMs: LAUNCHCTL_ENV_TIMEOUT_MS }, 'spawn', 'UDID', 'launchctl', 'unsetenv', 'DYLD_INSERT_LIBRARIES'],
+        [{ timeoutMs: LAUNCHCTL_ENV_TIMEOUT_MS }, 'spawn', 'UDID', 'launchctl', 'getenv', 'DYLD_INSERT_LIBRARIES'],
+      ])
+    })
+
+    it('a timed-out read throws, so it is never taken for "not set"', async () => {
+      const runner = mockRunner()
+      vi.mocked(runner.execWithOpts).mockRejectedValueOnce(new Error('timed out'))
+      await expect(new SimctlWrapper(runner).getSimulatorEnv('UDID', 'DYLD_INSERT_LIBRARIES')).rejects.toThrow('timed out')
     })
   })
 
