@@ -10,6 +10,11 @@ const mac = (...devices: DeviceSummary[]): SessionInfo[] => [{
 const target: ResumeTarget = { sessionId: 's1', deviceId: 'dev-1', since: 0 }
 
 describe('classifyResume', () => {
+  it('reattaches an admitted tester after a shared QA page reload', () => {
+    expect(classifyResume(mac(device({ busy: true, shared: { participants: 1, rejoinable: true } })), target, 0))
+      .toEqual({ kind: 'attach', sessionId: target.sessionId })
+  })
+
   it('joins a session waiting for this person', () => {
     expect(classifyResume(mac(device({ resumable: true, releasedAgoMs: 500 })), target, 0).kind).toBe('join')
   })

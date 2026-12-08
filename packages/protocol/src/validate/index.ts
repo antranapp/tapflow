@@ -67,6 +67,7 @@ import type {
   SessionActivity, SessionLeave, SessionStart, StreamRegister, UiTreeError, UiTreeResponse, UiReachResponse, UiFieldResponse, UiKeyboardResponse, CaptureTouched, CaptureLanded, DeviceKeyboardSet, DeviceKeyboardSetDone, DeviceKeyboardSetError,
   DeviceRunReset, DeviceRunResetDone, DeviceRunResetError, CaptureObserve,
   WatchStart, WatchStop,
+  ShareOpen, ShareJoin, ShareLeave, ShareTake, ShareRotate, ShareClose, ShareCursor,
 } from '../index.js'
 import type { Assert, EnvelopeOf, IsEmpty, SchemaExact } from './assert.js'
 
@@ -164,6 +165,20 @@ const BROWSER_INBOUND = {
   }),
   'watch:start': z.object({ type: z.literal('watch:start'), sessionId }),
   'watch:stop': z.object({ type: z.literal('watch:stop'), sessionId }),
+  'share:open': z.object({ type: z.literal('share:open'), sessionId }),
+  // The token is opaque to the client; capped so an oversized frame is dropped whole.
+  'share:join': z.object({ type: z.literal('share:join'), sessionId, token: z.string().min(1).max(128).optional() }),
+  'share:leave': z.object({ type: z.literal('share:leave'), sessionId }),
+  'share:take': z.object({ type: z.literal('share:take'), sessionId }),
+  'share:rotate': z.object({ type: z.literal('share:rotate'), sessionId }),
+  'share:close': z.object({ type: z.literal('share:close'), sessionId }),
+  // Normalized like a touch. Out of range is dropped rather than clamped: no in-repo sender produces one.
+  'share:cursor': z.object({
+    type: z.literal('share:cursor'), sessionId,
+    x: z.number().min(0).max(1), y: z.number().min(0).max(1),
+    space: z.literal('frame').optional(),
+    hidden: z.literal(true).optional(),
+  }),
   // Capped here as well as cut by the clients: an over-long frame is dropped whole, never answered.
   'session:activity': z.object({ type: z.literal('session:activity'), sessionId, label: z.string().min(1).max(200) }),
   'session:end': z.object({ type: z.literal('session:end'), sessionId }),
@@ -767,6 +782,13 @@ type _ClipboardWrite = Assert<V<'clipboard:write', ClipboardWrite>>
 type _NetworkSet = Assert<V<'network:set', NetworkSet>>
 type _WatchStart = Assert<V<'watch:start', WatchStart>>
 type _WatchStop = Assert<V<'watch:stop', WatchStop>>
+type _ShareOpen = Assert<V<'share:open', ShareOpen>>
+type _ShareJoin = Assert<V<'share:join', ShareJoin>>
+type _ShareLeave = Assert<V<'share:leave', ShareLeave>>
+type _ShareTake = Assert<V<'share:take', ShareTake>>
+type _ShareRotate = Assert<V<'share:rotate', ShareRotate>>
+type _ShareClose = Assert<V<'share:close', ShareClose>>
+type _ShareCursor = Assert<V<'share:cursor', ShareCursor>>
 type _SessionActivity = Assert<V<'session:activity', SessionActivity>>
 
 type _AgentRegister = Assert<V<'agent:register', AgentRegister>>

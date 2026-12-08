@@ -193,7 +193,8 @@ describe('protocol message interfaces', () => {
     // relay → agent), and the relay's `CaptureObserveDone`, `CaptureObserveError` and `CaptureObservation`. 111 with
     // `RunnerRefused`, the relay's answer to a runner-role socket sending what its role does not allow. 113 with the
     // optional host helpers: `AgentHelpersRequest` and `AgentHelpersResponse`, an admin's read or save relayed to one agent.
-    expect(messages.size).toBe(113)
+    // 126 with session sharing: seven `share:*` requests (browser → relay) and six relay replies.
+    expect(messages.size).toBe(126)
     // `InputKey` predates L1 and has always been named; it must be in here too.
     expect(messages.has('InputKey')).toBe(true)
   })
@@ -306,8 +307,8 @@ describe('protocol message interfaces', () => {
     expect(offenders).toEqual([])
     // 12 with `watch:refused`. The other three `watch:*` replies are not failures and carry `sessionId` directly.
     // 13 with `device:keyboard-set-error` (#1135), 14 with `device:run-reset-error` (#1139), 15 with
-    // `capture:observe-error` (L6a).
-    expect([...messages].filter(([, m]) => m.extends === 'SessionScoped')).toHaveLength(15)
+    // `capture:observe-error` (L6a), 16 with `share:refused`.
+    expect([...messages].filter(([, m]) => m.extends === 'SessionScoped')).toHaveLength(16)
     // `error` is the ninth, as of L5d. Pinned by name rather than only by the count, because the count alone
     // would be satisfied by any new member and this is the one whose membership was argued.
     expect(messages.get('GenericError')).toMatchObject({ literal: 'error', extends: 'SessionScoped' })

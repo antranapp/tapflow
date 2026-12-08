@@ -156,6 +156,25 @@ on it. A watch that ended or was refused stays so across a reconnect (`AISession
 
 **What the holder does is told to its watchers (A2), and only them**: `watch:action`, built by the relay from the input and app commands it passed on, plus the holder's own `session:activity` step names. The page keeps the last 100 (`useWatchSession`), shows them as steps that open onto their actions (`AgentActivity`, Trace's look rebuilt as a disclosure — Trace is Base UI), keeps the last picture and the log after the watch ends, and draws the agent's latest tap, swipe or pinch through the screens' `overlay` (`TouchMarksLayer` with a `touch`, placed per platform: iOS through `iosScreenLayout`, Android in the screen's own space, or as it is when the holder sent the frame's own points) — see "Touches are drawn by one model" below. The run video's replay passes a `timeline` instead: the runner's recorded touches on the playback clock (below). Typing arrives as a count and an opened URL without the URL — never add a field that carries either.
 
+### A shared session is the QA viewer in attach mode
+
+`/app-center/session/:id?t=<token>` (`SharedSession`) renders `DeviceViewer` with `attach`, and the QA page's viewer
+offers **Share** when the relay announces `'session-share'`. The share's state is `useShareSession`, fed by the
+viewer's own socket: the relay knows a participant by that socket, and the driver's input goes out on it.
+
+- **A shared page never sends `session:start`, `device:boot` or `app:install` on joining** — `share:join`, and a
+  reconnect while in a share sends that too. A link-joined page is a viewer from its first message (`viewingNow`):
+  the relay replays the screen and a `device:ready` *before* the presence naming the driver, and an install on that
+  ready would be refused.
+- **The relay restores a shared stream after an agent restart**, even if the driver changes during the rebind.
+- **A viewer's controls are `inert`**, on one element that stays mounted, so taking control never remounts the screen
+  and its decoder. The cursor layer reads the pointer from `window` for the same reason: an inert subtree gets no
+  pointer events.
+- **Restart and Capture flow are hidden while shared**: a restart is a shutdown, and a participant's shutdown is a
+  leave. Leaving the page sends `share:leave` in a layout cleanup, before `useRelay` closes the socket.
+- **Stopping a share keeps the device for the page that holds it** (`share:ended.kept` is true); any
+  other page shows why it ended. `DeviceViewer.share.test.tsx` reads what was sent in each case.
+
 ### Touches are drawn by one model, and the colour says which surface
 
 Every touch on a device or a picture of one is drawn by `lib/touchMarks` and nothing else: the QA viewer's own

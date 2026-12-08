@@ -110,6 +110,16 @@ describe('useAgentSession', () => {
     expect(mockSend.mock.calls.length).toBe(callCount + 2)
   })
 
+  it('lets the shared viewer leave on Back without a second device shutdown', () => {
+    const { result, unmount } = renderHook(() => useAgentSession('android'))
+    act(() => result.current.startDevice(makeDevice()))
+    act(() => result.current.onShareOwnership('sess-1', true))
+    act(() => result.current.handleBack())
+    expect(result.current.activeSessionId).toBeNull()
+    unmount()
+    expect(mockSend.mock.calls.map(([m]) => m.type)).not.toContain('device:shutdown')
+  })
+
   it('updates sessions on agents:listed message', async () => {
     const { result } = renderHook(() => useAgentSession('android'))
     const sessions = [makeSession({ agentName: 'mac-1' })]

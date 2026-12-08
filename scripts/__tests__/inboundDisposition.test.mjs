@@ -37,6 +37,7 @@ const FILES = {
   useNetworkControl: 'packages/dashboard/hooks/useNetworkControl.ts',
   MacResources: 'packages/dashboard/src/pages/MacResources.tsx',
   useWatchSession: 'packages/dashboard/hooks/useWatchSession.ts',
+  useShareSession: 'packages/dashboard/hooks/useShareSession.ts',
 }
 
 /** Entries of the table, comments stripped so prose cannot be read as a declaration. */
@@ -62,7 +63,7 @@ function entries(src) {
 const table_entries = entries(table)
 
 describe('inbound disposition', () => {
-  it('parsed every entry — 42, the browser-inbound surface', () => {
+  it('parsed every entry — 56, the browser-inbound surface', () => {
     // The compiler already refuses a missing key, so this is not the coverage assertion; it is the
     // parser's own honesty check. Without it the two assertions below pass on an empty map.
     // 29 as of #542: `device:shutdown-error` gave the shutdown pair the failure member it lacked.
@@ -70,8 +71,8 @@ describe('inbound disposition', () => {
     // `device:boot-waiting` (L2). 40 with the lease pair (S5), which the dashboard never asks for. 42 with the
     // keyboard-set pair (#1135), 44 with the run-reset pair (#1139). 45 adds `app:log`, 46 `app:log:run`. 49 with
     // MCP Flow Capture's observation (L6a), which only an MCP holder is ever sent. 50 with `runner:refused`, which only
-    // a runner-token socket is sent.
-    expect(table_entries.size).toBe(50)
+    // a runner-token socket is sent. 56 with the six `share:*` replies of a shared session.
+    expect(table_entries.size).toBe(56)
   })
 
   it('every entry is exactly one of at / ignored', () => {

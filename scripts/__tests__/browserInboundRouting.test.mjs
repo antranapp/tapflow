@@ -390,6 +390,14 @@ describe('browser-inbound routing matches the protocol union', () => {
       'watch:stop': 'sessionId',
       // A2: a flow step's name for watchers; unanswered, so an older relay drops it with nothing waiting.
       'session:activity': 'label sessionId',
+      // Session sharing, gated on the relay's `'session-share'` feature.
+      'share:open': 'sessionId',
+      'share:join': 'sessionId token?',
+      'share:leave': 'sessionId',
+      'share:take': 'sessionId',
+      'share:rotate': 'sessionId',
+      'share:close': 'sessionId',
+      'share:cursor': 'hidden? sessionId space? x y',
     },
     RelayToAgent: {
       // #1085: what the relay accepts beyond every relay's messages; absent from an older one.
@@ -448,6 +456,13 @@ describe('browser-inbound routing matches the protocol union', () => {
       'capture:observation': 'landed? requestId sessionId touched?',
       // Runner accounts: a message a runner-role socket may not send, answered rather than closed.
       'runner:refused': 'message refusedType requestId? sessionId?',
+      // Session sharing: built by the relay, sent to a shared session's own people only.
+      'share:opened': 'sessionId shareUrl? token',
+      'share:refused': 'message reason request sessionId',
+      'share:joined': 'buildId? capabilities deviceId sessionId',
+      'share:presence': 'driver isSharer? participants sessionId sharer you',
+      'share:peer-cursor': 'from hidden? sessionId space? x y',
+      'share:ended': 'kept? reason sessionId',
     },
   }
 

@@ -1,9 +1,9 @@
-import { randomUUID } from 'crypto'
+import { randomBytes, randomUUID } from 'crypto'
 import { WebSocket } from 'ws'
 import type { DeviceStatus } from '@tapflowio/agent-core'
 import type { AgentResources, SessionInfo } from './types.js'
 import type { BooterClass } from './admission/HostBootGate.js'
-import type { AiClientKind, ChromePayload, DeviceSummary, MacAdmission, ServiceTier, ClientKind, DeviceDetails, DeviceReport, FormFactor, Point, PointSpace, PosturesPayload, WatchEndReason } from '@tapflowio/protocol'
+import type { AiClientKind, ChromePayload, DeviceSummary, MacAdmission, ServiceTier, ClientKind, DeviceDetails, DeviceReport, FormFactor, Point, PointSpace, PosturesPayload, ShareEndReason, ShareParticipant, WatchEndReason } from '@tapflowio/protocol'
 
 export interface Session {
   id: string
@@ -72,6 +72,8 @@ export interface Session {
   postures?: PosturesPayload
   deviceInfo?: DeviceDetails
   idleTimer: ReturnType<typeof setTimeout> | null
+  deferredIdleShutdown?: true
+  pendingDestructive?: Map<string, { count: number; expiresAt: number }>
   /** Whether the last holder to let go was an AI client holding the device for itself. Read with `idleTimer`: a device whose idle countdown is
    *  running for a person is theirs to come back to, and a lease must not take it and wipe it. `lastBoot` cannot
    *  say so — it names whoever cold-booted the device, and a person picks up automation's devices warm. */
@@ -91,7 +93,7 @@ export interface Session {
   observe?: { owner: string; sent: string[] }
   /** The boot last sent to the agent: the `observed` it carried, and the last `capture:observe` an MCP holder's
    *  arming sent the agent since (`said`). Read and cleared by that boot's own `device:ready` (its `requestId`). */
-  bootArmed?: { requestId: string; sent: boolean; said?: boolean }
+  bootArmed?: { requestId: string; sent: boolean; said?: boolean; relayAttach?: true }
   /** Who cold-booted the device this session drives, and when — kept after the holder leaves, since that is when
    *  it matters: it is what the per-Mac automation cap counts and shuts down (`admission/capacity.ts`). Set when
    *  the relay forwards a cold boot, undone if that boot fails or turns out warm, cleared on `shutdown-done`.
@@ -120,7 +122,10 @@ export interface Session {
   installed?: InstalledBuild
   /** The install last sent to the agent, and the `keepIfInstalled` requests of the same build waiting on it. Only the
    *  latest: a reply to an older one says nothing about what is on the device now. */
-  pendingInstall?: InstalledBuild & { requestId: string; waiters: string[] }
+  pendingInstall?: InstalledBuild & { requestId: string; waiters: string[]; sentAt?: number }
+  /** The last boot the relay sent the agent for this session, as sent. Read only to boot a shared session's device
+   *  again after its agent restarts while nobody drives (`RelayServer.rebootShared`): there is then no browser to. */
+  bootPayload?: { deviceId: string; acceptH264?: boolean; secureContext?: boolean; serviceTier?: ServiceTier } & Record<string, unknown>
   /**
    * The person this device is waiting for: a human holder whose socket went while the idle countdown runs (#1087).
    * The owner fields above are cleared on release, so without this the same person coming back from another browser
@@ -143,6 +148,34 @@ export interface Session {
   /** The wait and notice a forwarded shutdown replaced, put back if the agent reports it failed: the device is still up
    *  and its countdown still runs, so the person is still waited for. */
   shutdownUndo?: { waitingOwner: NonNullable<Session['waitingOwner']>; endedBy: Session['endedBy'] }
+  /**
+   * A person shared this session by link (`share:*`). While it is set the session's people are its participants
+   * (`SessionManager.participants`): the driver is still `owner` / `browserSocket`, and the others view. Lives exactly
+   * as long as somebody is in the session — the last one out ends it, so a link never outlives the people it let in.
+   */
+  share?: SessionShare
+}
+
+export interface SessionShare {
+  token: string
+  /** The signed-in user who shared it. Only they rotate or stop the share, from any tab. */
+  sharerUser: string
+  /** Users let in so far, the sharer included: they come back (a reload) without the token. */
+  joinedUsers: Set<string>
+}
+
+/** One socket in a shared session. The driver is one of these too, and is the one `browserSocket` names. */
+export interface ParticipantRecord {
+  /** Shown to the others; not a user id or an owner key, which a participant must not learn about another. */
+  id: string
+  ownerKey: string
+  user: string
+  minted: boolean
+  label: string
+  name: string
+  color: string
+  /** Order of arrival, for the colour and for who leads the list. */
+  seq: number
 }
 
 export type InstalledBuild = { buildId: number; filePath: string }
@@ -215,6 +248,29 @@ export function parseIdleTimeoutMs(
  *  cap is what bounds a session's fan-out. */
 export const MAX_WATCHERS_PER_SESSION = 4
 
+/** How many sockets may be in one shared session, the driver included. The same egress budget as the watch cap
+ *  (one driver and four viewers): a person's session has no watchers, so the two never add up. */
+export const MAX_PARTICIPANTS_PER_SESSION = 5
+
+/** Participant colours, assigned in order of arrival. Chosen to read on both a light and a dark device screen. */
+export const PARTICIPANT_COLORS = ['#2563eb', '#db2777', '#16a34a', '#ea580c', '#7c3aed', '#0891b2'] as const
+
+/** Told which participants a session lost and why, so the server can say so before the sockets are forgotten. */
+export type ParticipantsEvicted = (sessionId: string, sockets: WebSocket[], reason: ShareEndReason) => void
+
+export type ShareJoinResult =
+  | { ok: true; participant: ParticipantRecord }
+  | { ok: false; failure: 'not-found' | 'bad-token' | 'full' }
+
+/** Who a participant is: what the handshake and the auth record say about the joining socket. */
+export interface ParticipantIdentity {
+  ownerKey: string
+  user: string
+  minted: boolean
+  label: string
+  name: string
+}
+
 export function isAiClientKind(kind: ClientKind | null | undefined): kind is AiClientKind {
   return kind === 'mcp' || kind === 'flow-runner'
 }
@@ -257,12 +313,34 @@ export class SessionManager {
    */
   private watchers = new Map<string, Map<WebSocket, string>>()
   private watcherSocketIndex = new Map<WebSocket, Set<string>>()
+  /**
+   * The people in each shared session, the driver included. **Separate from `watchers` on purpose**: `join()` evicts
+   * watchers on any change of holder, and a watch is only for an AI client's session — the opposite of a share, which
+   * is a person's session whose holder changes by design (`handOver`).
+   */
+  private participants = new Map<string, Map<WebSocket, ParticipantRecord>>()
+  private participantSocketIndex = new Map<WebSocket, Set<string>>()
+  private participantSeq = 0
   private readonly idleTimeoutMs: number
   private readonly onWatchersEvicted: WatchersEvicted
+  private readonly onParticipantsEvicted: ParticipantsEvicted
+  private readonly now: () => number
+  private readonly mintToken: () => string
 
-  constructor(options: { idleTimeoutMs?: number; onWatchersEvicted?: WatchersEvicted } = {}) {
+  constructor(options: {
+    idleTimeoutMs?: number
+    onWatchersEvicted?: WatchersEvicted
+    onParticipantsEvicted?: ParticipantsEvicted
+    now?: () => number
+    mintToken?: () => string
+  } = {}) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? parseIdleTimeoutMs(process.env['IDLE_TIMEOUT_MS'])
     this.onWatchersEvicted = options.onWatchersEvicted ?? (() => {})
+    this.onParticipantsEvicted = options.onParticipantsEvicted ?? (() => {})
+    this.now = options.now ?? Date.now
+    // 128 bits, URL-safe. The token alone admits nobody (the join also needs a teammate's credential), so it guards
+    // against a teammate who merely sees the session in the device list, not against the internet.
+    this.mintToken = options.mintToken ?? (() => randomBytes(16).toString('base64url'))
   }
 
   /**
@@ -313,8 +391,17 @@ export class SessionManager {
   /** A session kept for a device that has left, with nothing left holding it: nobody's tab, no countdown for a
    *  dropped person, no watcher, no boot in flight. */
   goneAndVacant(s: Session): boolean {
-    return s.deviceGone === true && s.owner === null && s.browserSocket === null && s.idleTimer === null &&
+    return s.deviceGone === true && !this.isHeld(s) && s.browserSocket === null && s.idleTimer === null &&
       s.lastBootPending === undefined && this.watchersOf(s.id).length === 0
+  }
+
+  /**
+   * Somebody is in this session: a holder, or the people of a share while nobody drives. **The one answer to "is this
+   * device free"** for every gate that used to read `owner === null` — a shared session whose driver left is not free,
+   * and a teammate outside it must not shut it down, lease it or sweep it under the people still looking at it.
+   */
+  isHeld(s: Session): boolean {
+    return s.owner !== null || (this.participants.get(s.id)?.size ?? 0) > 0
   }
 
   create(agentSocket: WebSocket, devices: DeviceReport[] = [], agentName?: string, agentPlatform?: string, agentId?: string, agentCapabilities?: string[]): string[] {
@@ -456,8 +543,12 @@ export class SessionManager {
     ) {
       return { ok: false, failure: 'held-by-another' }
     }
+    // A shared session is joined by `share:join`, never by `session:start` — not even by its own driver's client: that
+    // path clears the wait and hands the joiner a boot and an install. The relay also refuses this start as session-busy.
+    if ((this.participants.get(sessionId)?.size ?? 0) > 0) return { ok: false, failure: 'held-by-another' }
     // Decided by the join that stops a countdown. A later re-join by the same client (MCP's `connect_device` again)
     // finds no timer and must not forget it; a person taking the device over makes it theirs to leave.
+    session.deferredIdleShutdown = undefined
     if (session.idleTimer !== null) session.idleResumeOnLeave = isAiClientKind(holder.kind)
     else if (!isAiClientKind(holder.kind)) session.idleResumeOnLeave = false
     if (session.idleTimer) { clearTimeout(session.idleTimer); session.idleTimer = null }
@@ -486,7 +577,7 @@ export class SessionManager {
     if (!isAiClientKind(holder.kind)) {
       const waited = session.waitingOwner
       if (waited && waited.user !== owner.user) {
-        session.endedBy = { ownerUser: waited.user, byLabel: holder.label, byName: holder.name ?? holder.label, at: Date.now() }
+        session.endedBy = { ownerUser: waited.user, byLabel: holder.label, byName: holder.name ?? holder.label, at: this.now() }
       }
       if (session.endedBy?.ownerUser === owner.user) session.endedBy = undefined
       session.waitingOwner = undefined
@@ -508,7 +599,10 @@ export class SessionManager {
   remove(sessionId: string): void {
     const session = this.sessions.get(sessionId)
     if (!session) return
+    session.pendingDestructive?.clear()
     this.evictWatchers(sessionId, 'session-ended', () => true)
+    this.evictParticipants(sessionId, 'session-ended', () => true)
+    session.share = undefined
     if (session.idleTimer) { clearTimeout(session.idleTimer); session.idleTimer = null }
     if (session.streamSocket) this.streamSocketIndex.delete(session.streamSocket)
     this.unindexBrowser(session)
@@ -518,7 +612,11 @@ export class SessionManager {
     this.sessions.delete(sessionId)
   }
 
-  clearBrowser(sessionId: string, onTimeout?: () => void): void {
+  /**
+   * @param leaver  who left, when the owner fields no longer say: the last person out of a shared session whose driver
+   *                seat was already empty. The countdown is then theirs to come back to (#1087).
+   */
+  clearBrowser(sessionId: string, onTimeout?: () => void, leaver?: { user: string; label: string; name: string }): void {
     const session = this.sessions.get(sessionId)
     if (!session) return
     if (session.browserSocket) {
@@ -532,7 +630,7 @@ export class SessionManager {
     }
     const leavingPerson = session.owner !== null && session.ownerUser !== null && !isAiClientKind(session.holderKind)
       ? { user: session.ownerUser, label: session.holderLabel ?? session.ownerUser, name: session.holderName ?? session.holderLabel ?? session.ownerUser }
-      : null
+      : leaver ?? null
     session.owner = null
     session.ownerMinted = false
     session.ownerUser = null
@@ -552,7 +650,7 @@ export class SessionManager {
       }, this.idleTimeoutMs)
       // The countdown that just started is a person's either way: this one's, or the one an AI client borrowed and is
       // now handing back (`lastHolderWasAi` stays false then). Restored in full, as the timer is.
-      const now = Date.now()
+      const now = this.now()
       if (leavingPerson) session.waitingOwner = { ...leavingPerson, since: now, deadline: now + this.idleTimeoutMs }
       else if (session.waitingOwner && !session.lastHolderWasAi) {
         session.waitingOwner = { ...session.waitingOwner, since: now, deadline: now + this.idleTimeoutMs }
@@ -574,7 +672,7 @@ export class SessionManager {
     const waited = session?.waitingOwner
     if (!session || !waited) return
     session.shutdownUndo = { waitingOwner: waited, endedBy: session.endedBy }
-    if (waited.user !== by.user) session.endedBy = { ownerUser: waited.user, byLabel: by.label, byName: by.name, at: Date.now() }
+    if (waited.user !== by.user) session.endedBy = { ownerUser: waited.user, byLabel: by.label, byName: by.name, at: this.now() }
     session.waitingOwner = undefined
   }
 
@@ -626,6 +724,7 @@ export class SessionManager {
   rebind(sessionId: string, agentSocket: WebSocket, device: DeviceReport, agent: AgentIdentity): void {
     const session = this.sessions.get(sessionId)
     if (!session) return
+    session.pendingDestructive?.clear()
     const old = session.agentSocket
 
     // Drop from the old socket's set BEFORE reassigning. `remove()` dereferences the index through
@@ -725,6 +824,209 @@ export class SessionManager {
     if (evicted.length === 0) return
     for (const ws of evicted) this.removeWatcher(sessionId, ws)
     this.onWatchersEvicted(sessionId, evicted, reason)
+  }
+
+  // ── session sharing ─────────────────────────────────────────────────────────
+  //
+  // Whether a socket *may* share, join or take control is the server's question (auth, the holder's kind, a boot in
+  // flight); these keep the sets, the token and the owner fields consistent.
+
+  /**
+   * Open a share of the session `driver` holds, or return the one already open. The driver becomes its first
+   * participant. @returns null when the session is gone or `driver` does not hold it.
+   */
+  openShare(sessionId: string, driver: WebSocket, who: ParticipantIdentity): SessionShare | null {
+    const session = this.sessions.get(sessionId)
+    if (!session || session.browserSocket !== driver || session.owner !== who.ownerKey) return null
+    if (!session.share) {
+      session.share = { token: this.mintToken(), sharerUser: who.user, joinedUsers: new Set([who.user]) }
+    }
+    this.addParticipant(sessionId, driver, who)
+    return session.share
+  }
+
+  /** A new token; everyone stays. @returns null without an open share. */
+  rotateShare(sessionId: string): string | null {
+    const session = this.sessions.get(sessionId)
+    if (!session?.share) return null
+    session.share.token = this.mintToken()
+    return session.share.token
+  }
+
+  /**
+   * Admit `ws` to the shared session as a viewer. The token, or being someone already let in (a reload, the sharer's
+   * other tab), admits; the server has already checked the credential. Joining twice is one participant.
+   */
+  joinShare(sessionId: string, ws: WebSocket, who: ParticipantIdentity, token: string | undefined): ShareJoinResult {
+    const session = this.sessions.get(sessionId)
+    const share = session?.share
+    if (!session || !share) return { ok: false, failure: 'not-found' }
+    const existing = this.participants.get(sessionId)?.get(ws)
+    if (existing) return { ok: true, participant: existing }
+    if (token === undefined ? !share.joinedUsers.has(who.user) : token !== share.token) return { ok: false, failure: 'bad-token' }
+    if ((this.participants.get(sessionId)?.size ?? 0) >= MAX_PARTICIPANTS_PER_SESSION) return { ok: false, failure: 'full' }
+    share.joinedUsers.add(who.user)
+    return { ok: true, participant: this.addParticipant(sessionId, ws, who) }
+  }
+
+  private addParticipant(sessionId: string, ws: WebSocket, who: ParticipantIdentity): ParticipantRecord {
+    let set = this.participants.get(sessionId)
+    if (!set) { set = new Map(); this.participants.set(sessionId, set) }
+    const existing = set.get(ws)
+    if (existing) return existing
+    const seq = this.participantSeq++
+    const used = new Set([...set.values()].map((p) => p.color))
+    const color = PARTICIPANT_COLORS.find((c) => !used.has(c)) ?? PARTICIPANT_COLORS[seq % PARTICIPANT_COLORS.length]
+    const record: ParticipantRecord = { id: randomUUID().slice(0, 8), ...who, color, seq }
+    set.set(ws, record)
+    let ids = this.participantSocketIndex.get(ws)
+    if (!ids) { ids = new Set(); this.participantSocketIndex.set(ws, ids) }
+    ids.add(sessionId)
+    return record
+  }
+
+  /**
+   * Make participant `ws` the driver. The previous driver stays in as a viewer. **Not `join()`**, and nothing about
+   * the device is touched: no wait is cleared, no countdown changed, no keyboard reset owed (#1134) — everyone is
+   * looking at the same running device, and changing its language under them would be wrong. `lastPersonUser` does
+   * move, so the new driver coming back later is not "someone new" either.
+   *
+   * @returns the socket that drove before (null for an empty seat), or null as a whole when `ws` is not a participant.
+   */
+  handOver(sessionId: string, ws: WebSocket): { previous: WebSocket | null; gestureInFlight: boolean } | null {
+    const session = this.sessions.get(sessionId)
+    const record = this.participants.get(sessionId)?.get(ws)
+    if (!session || !record) return null
+    const previous = session.browserSocket
+    if (previous === ws) return { previous, gestureInFlight: false }
+    const gestureInFlight = session.gesture !== null || session.pinch !== null
+    this.unindexBrowser(session)
+    session.browserSocket = ws
+    session.owner = record.ownerKey
+    session.ownerMinted = record.minted
+    session.ownerUser = record.user
+    session.holderKind = 'dashboard'
+    session.holderLabel = record.label
+    session.holderName = record.name
+    session.holderStream = true
+    session.gesture = null
+    session.pinch = null
+    session.touchCancelled = false
+    if (/^\d+$/.test(record.user)) session.lastPersonUser = record.user
+    let held = this.browserSocketIndex.get(ws)
+    if (!held) { held = new Set(); this.browserSocketIndex.set(ws, held) }
+    held.add(session)
+    return { previous, gestureInFlight }
+  }
+
+  /**
+   * `ws` is leaving the shared session — `share:leave`, or its socket closed. If it drove, the seat empties and stays
+   * empty: nobody is promoted, the others can take control. **The countdown starts only when the last one is out**, and
+   * it is then the leaver's to come back to; the share ends with it.
+   *
+   * @returns whether `ws` was in the session.
+   */
+  leaveShare(sessionId: string, ws: WebSocket, onTimeout: () => void): boolean {
+    const session = this.sessions.get(sessionId)
+    const set = this.participants.get(sessionId)
+    const record = set?.get(ws)
+    if (!session || !set || !record) return false
+    this.removeParticipant(sessionId, ws)
+    const wasDriver = session.browserSocket === ws
+    const left = this.participants.get(sessionId)?.size ?? 0
+    if (left > 0) {
+      if (wasDriver) this.vacateSeat(session)
+      return true
+    }
+    session.share = undefined
+    if (wasDriver) this.clearBrowser(sessionId, onTimeout)
+    else this.clearBrowser(sessionId, onTimeout, { user: record.user, label: record.label, name: record.name })
+    return true
+  }
+
+  /** The driver is gone and others remain: the seat is empty, with no countdown. */
+  private vacateSeat(session: Session): void {
+    if (session.owner !== null) {
+      session.lastHolderWasAi = false
+    }
+    this.unindexBrowser(session)
+    session.browserSocket = null
+    session.owner = null
+    session.ownerMinted = false
+    session.ownerUser = null
+    session.holderKind = null
+    session.holderLabel = null
+    session.holderName = null
+    session.holderStream = true
+    session.gesture = null
+    session.pinch = null
+    session.touchCancelled = false
+  }
+
+  /**
+   * Stop sharing. `keeper` — the sharer's socket that asked, or any of the sharer's in the session — drives; everyone
+   * else is evicted with `share-closed`. With no keeper in the session the seat empties and the usual countdown starts.
+   */
+  closeShare(sessionId: string, keeper: WebSocket | null, onTimeout: () => void): void {
+    const session = this.sessions.get(sessionId)
+    const share = session?.share
+    if (!session || !share) return
+    const set = this.participants.get(sessionId)
+    const keep = keeper && set?.has(keeper)
+      ? keeper
+      : [...(set ?? [])].find(([, p]) => p.user === share.sharerUser)?.[0] ?? null
+    const last = (session.browserSocket ? set?.get(session.browserSocket) : undefined) ?? [...(set?.values() ?? [])].at(-1)
+    if (keep && session.browserSocket !== keep) this.handOver(sessionId, keep)
+    this.evictParticipants(sessionId, 'share-closed', (ws) => ws !== keep)
+    if (keep) this.removeParticipant(sessionId, keep)
+    session.share = undefined
+    if (!keep) this.clearBrowser(sessionId, onTimeout, last && { user: last.user, label: last.label, name: last.name })
+  }
+
+  private removeParticipant(sessionId: string, ws: WebSocket): void {
+    const set = this.participants.get(sessionId)
+    if (!set?.delete(ws)) return
+    if (set.size === 0) this.participants.delete(sessionId)
+    const ids = this.participantSocketIndex.get(ws)
+    ids?.delete(sessionId)
+    if (ids?.size === 0) this.participantSocketIndex.delete(ws)
+  }
+
+  private evictParticipants(sessionId: string, reason: ShareEndReason, which: (ws: WebSocket) => boolean): void {
+    const set = this.participants.get(sessionId)
+    if (!set) return
+    const session = this.sessions.get(sessionId)
+    const evicted = [...set.keys()].filter(which)
+    if (evicted.length === 0) return
+    for (const ws of evicted) {
+      this.removeParticipant(sessionId, ws)
+      if (session && session.browserSocket === ws) this.vacateSeat(session)
+    }
+    this.onParticipantsEvicted(sessionId, evicted, reason)
+  }
+
+  /** The shared sessions this socket is in. */
+  sharedSessionsOf(ws: WebSocket): string[] {
+    return [...(this.participantSocketIndex.get(ws) ?? [])]
+  }
+
+  participantsOf(sessionId: string): WebSocket[] {
+    return [...(this.participants.get(sessionId)?.keys() ?? [])]
+  }
+
+  participant(sessionId: string, ws: WebSocket): ParticipantRecord | undefined {
+    return this.participants.get(sessionId)?.get(ws)
+  }
+
+  /** The presence list as each participant sees it: who is in, who drives, who shared. */
+  presence(sessionId: string): { driver: string | null; sharer: string | null; participants: ShareParticipant[] } | null {
+    const session = this.sessions.get(sessionId)
+    const set = this.participants.get(sessionId)
+    if (!session?.share || !set) return null
+    const records = [...set.entries()].sort(([, a], [, b]) => a.seq - b.seq)
+    const driver = records.find(([ws]) => ws === session.browserSocket)?.[1].id ?? null
+    const sharer = records.find(([, p]) => p.user === session.share?.sharerUser)?.[1].id ?? null
+    return { driver, sharer, participants: records.map(([, p]) => ({ id: p.id, name: p.name, color: p.color })) }
   }
 
   setResources(agentSocket: WebSocket, resources: AgentResources): void {
@@ -858,7 +1160,7 @@ export class SessionManager {
    * person comes back from another browser as another client. Without it those fields are left out.
    */
   list(asker: string, isAlive: (ws: WebSocket) => boolean, admissionOf: (sessions: Session[]) => MacAdmission, askerUser?: string): SessionInfo[] {
-    const now = Date.now()
+    const now = this.now()
     // Group sessions by agentSocket
     const agentMap = new Map<WebSocket, Session[]>()
     for (const session of this.sessions.values()) {
@@ -898,7 +1200,13 @@ export class SessionManager {
         sessionId: s.id,
         ...(this.liveAiHolder(s, isAlive) ? { holder: { kind: s.holderKind as AiClientKind, user: s.holderLabel ?? 'unknown' } } : {}),
         ...this.ownership(s, asker, askerUser, isAlive, now),
-        busy:
+        ...(s.share ? {
+          shared: {
+            participants: this.participants.get(s.id)?.size ?? 0,
+            ...(askerUser !== undefined && s.share.joinedUsers.has(askerUser) ? { rejoinable: true as const } : {}),
+          },
+        } : {}),
+        busy: (s.owner === null && (this.participants.get(s.id)?.size ?? 0) > 0) || (
           s.owner !== null &&
           s.owner !== asker &&
           s.browserSocket !== null &&
@@ -907,7 +1215,7 @@ export class SessionManager {
           // read `busy` while a join for it would have succeeded, locking every other tester out of a
           // device the relay was ready to hand them.
           s.browserSocket.readyState === WebSocket.OPEN &&
-          isAlive(s.browserSocket),
+          isAlive(s.browserSocket)),
       })),
     }))
   }
