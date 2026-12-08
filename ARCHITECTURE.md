@@ -1,8 +1,21 @@
 # Tapflow architecture
 
-The relay can run on Linux or macOS, including in Docker on a Linux server or NAS. It serves the browser dashboard, manages QA sessions, stores builds and routes commands and live streams. For iOS, the agent and simulator run together on an Apple silicon Mac with Xcode and an installed iOS Simulator runtime. For Android, the agent runs alongside the emulator and needs the Android SDK and an Android Virtual Device (AVD). [Host requirements](docs/operate/requirements.md) · [Deployment options](docs/operate/deployment.md)
+## Executive overview
+
+```mermaid
+flowchart LR
+    Team["Product, design, and QA teams"] --> Browser["Web browser"]
+    Browser <-->|"Test the app and see it live"| Relay["Tapflow relay"]
+    Builds["Development team"] -->|"Publishes test builds"| Relay
+    Relay <--> IOS["iOS host<br/>Runs the iPhone simulator"]
+    Relay <--> Android["Android host<br/>Runs the Android emulator"]
+```
+
+Teams open Tapflow in a browser, choose an app build, and use it on a shared simulator or emulator. The relay connects everyone to the right device. The iOS host needs a Mac, and the relay can run on Linux or a Mac.
 
 ## System components
+
+The relay can run on Linux or macOS, including in Docker on a Linux server or NAS. It serves the browser dashboard, manages QA sessions, stores builds and routes commands and live streams. For iOS, the agent and simulator run together on an Apple silicon Mac with Xcode and an installed iOS Simulator runtime. For Android, the agent runs alongside the emulator and needs the Android SDK and an Android Virtual Device (AVD). [Host requirements](docs/operate/requirements.md) · [Deployment options](docs/operate/deployment.md)
 
 ```mermaid
 flowchart LR
