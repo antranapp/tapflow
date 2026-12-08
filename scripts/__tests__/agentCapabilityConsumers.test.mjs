@@ -64,8 +64,9 @@ describe('dashboard capability consumers', () => {
 
     // An empty list proves no consumer was scanned, not that consumers agree. The cardinality also
     // catches a narrower matcher that loses one of the current selector/viewer forms. 5 with the app log watch's
-    // check on `session:rebound`.
-    expect(consumers).toHaveLength(5)
+    // check on `session:rebound`. 6 with the same check
+    // on `share:joined`, which a shared session's joiner reads instead of `session:joined`.
+    expect(consumers).toHaveLength(6)
 
     const unknown = consumers.filter(({ capability }) => !declared.has(capability))
     expect(unknown).toEqual([])

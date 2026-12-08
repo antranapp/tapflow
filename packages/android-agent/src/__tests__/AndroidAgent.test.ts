@@ -1449,6 +1449,25 @@ describe('AndroidAgent', () => {
       })
       afterEach(() => vi.mocked(probeEmulator).mockReturnValue({ state: 'gone' }))
 
+      it('reports an offline shared emulator without launching it', async () => {
+        const agent = new AndroidAgent({}, mockAdb(false))
+        await agent.connect(`ws://localhost:${port}`)
+        const browser = new WebSocket(`ws://localhost:${port}`)
+        try {
+          await waitForOpen(browser)
+          const sessionId = agent.sessionId!
+          browser.send(JSON.stringify({ type: 'session:start', sessionId }))
+          await waitForType(browser, 'session:joined')
+          const outcome = waitForType(browser, 'device:boot-error')
+          internals(agent).handleRelayMessage({ type: 'device:boot', sessionId, requestId: 'attach', payload: { deviceId: 'avd:Pixel_8_API_34', attachRunning: true } })
+          await outcome
+          expect(launcherOf(agent).launch).not.toHaveBeenCalled()
+        } finally {
+          agent.disconnect()
+          browser.close()
+        }
+      })
+
       it('launches with wipeData when the toggle was armed', async () => {
         const agent = new AndroidAgent({}, mockAdb(false))
         await agent.connect(`ws://localhost:${port}`)

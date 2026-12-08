@@ -477,6 +477,21 @@ without a reply, and a relay that sends `holder` understands the message.
 `watch:refused` extends `SessionScoped`; the other three carry `sessionId` directly, because the base is for a
 failure a session is waiting on and they are not failures.
 
+## Sharing a session — one driver, by link
+
+A person's QA session can be shared: `share:open` mints a token, `share:join` admits a signed-in teammate who has it,
+`share:take` makes them the driver, and `share:leave` / `share:close` end it. `share:presence` is one message for both
+who is in and who drives; `share:cursor` / `share:peer-cursor` carry pointers between participants and never reach an
+agent. A relay that understands any of it says `'session-share'` in `AgentsListed.features`, and a dashboard offers
+Share only then — an older relay drops `share:*` without a reply.
+
+**Joining, taking control and leaving are messages of their own, never `session:start`, `device:boot` or
+`app:install`**, which is what keeps the app as it was: those are the messages that reset or reinstall. The relay
+also rewrites or refuses whatever would wipe the app while sharing is open; see relay AGENTS.md.
+
+`share:refused` extends `SessionScoped` and names the `request` it answers, so one page can tell a refused join from
+a refused take-over. `share:ended` goes to the socket that keeps the device too, so its page stops showing a share.
+
 ## Every direction is declared, and an agent's send is typed
 
 The six unions cover the whole wire: `BrowserToRelay`, `AgentToRelay`, `RelayToAgent`, `RelayToBrowser`,

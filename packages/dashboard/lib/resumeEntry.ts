@@ -28,6 +28,7 @@ export interface ResumeTarget {
 export type ResumeStep =
   /** Keep the target and read the next listing. */
   | { kind: 'wait'; why: 'mac-away' | 'ai-holding' | 'own-tab'; agentName?: string; device?: DeviceSummary }
+  | { kind: 'attach'; sessionId: string }
   | { kind: 'join'; agentName: string; device: DeviceSummary }
   /** The device is off, or on and not this person's to come back to: ask before starting it. */
   | { kind: 'restart'; agentName: string; device: DeviceSummary }
@@ -50,6 +51,7 @@ export function classifyResume(sessions: SessionInfo[], target: ResumeTarget, no
     return now - target.since > GIVE_UP_MS ? { kind: 'gone' } : { kind: 'wait', why: 'mac-away' }
   }
   const { agentName, device } = same
+  if (device.shared?.rejoinable) return { kind: 'attach', sessionId: device.sessionId }
   if (device.waiting?.aiHolding && device.waiting.yours) return { kind: 'wait', why: 'ai-holding', agentName, device }
   if (device.resumable) {
     if (target.ownTabSince !== undefined && (device.releasedAgoMs ?? 0) < OWN_TAB_SETTLE_MS) {

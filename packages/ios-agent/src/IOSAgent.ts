@@ -86,7 +86,7 @@ interface TouchWatch {
   /** Gestures in a row the log placed nothing for, once it had spoken. */
   misses: number
 }
-const AGENT_CAPABILITIES: AgentCapability[] = ['clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'launch-env', 'touch-cancel', 'field-value', 'keyboard-reset', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe']
+const AGENT_CAPABILITIES: AgentCapability[] = ['attach-running', 'clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'launch-env', 'touch-cancel', 'field-value', 'keyboard-reset', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe']
 
 // Human prose for each reason. Not in `@tapflowio/protocol`: that package's main entry must stay
 // runtime-free so it erases under `import type` and never reaches the dashboard bundle — a lookup
@@ -1317,7 +1317,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   // `requestId` is a parameter, never a field on `state`: `bootSeq` exists because two boots overlap,
   // and a correlator hoisted onto shared state would answer the first request with the second's id.
   // Optional because the relay's idle timer boots nothing — but every *browser* boot carries one.
-  private async handleDeviceBoot(sessionId: string, deviceId: string, fullErase = false, acceptH264 = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, warmTree = false, serviceTier?: ServiceTier, runReset?: RunResetRequest, observed = false, touchObservations = false): Promise<void> {
+  private async handleDeviceBoot(sessionId: string, deviceId: string, fullErase = false, acceptH264 = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, warmTree = false, serviceTier?: ServiceTier, runReset?: RunResetRequest, observed = false, touchObservations = false, attachRunning = false): Promise<void> {
     const state = this.deviceStates.get(sessionId)
     // Split, because the two halves are not the same kind of nothing. No open control channel means the
     // answer itself has nowhere to go, so this is the one abandonment that stays silent — and the caller
@@ -1373,7 +1373,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // — and kept, the boot waited out its respawn cooldown and started from the panel lit before.
       if (cold) this.stopGuest(deviceId)
 
-      if (fullErase) {
+      if (attachRunning) {
+        if (target.status !== 'booted') throw new PlatformError('The shared simulator is no longer running.')
+      } else if (fullErase) {
         // `simctl erase` only accepts a shut-down device, and a device is often already running —
         // it survives agent restarts and sessions that ended without a clean shutdown. Without this
         // the boot fails outright (#439).
@@ -1458,7 +1460,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       const bootedDevice = await this.simctl.waitUntilBooted(deviceId, { isStale: () => seq !== state.bootSeq })
       // Before anything runs on the device: the network arm below starts nothing, and the run installs its app after the
       // ready. Clearing an app now and installing it after leaves a clean container.
-      const runResetReport = runReset ? await this.resetForRun(deviceId, runReset, () => seq !== state.bootSeq) : undefined
+      const runResetReport = !attachRunning && runReset ? await this.resetForRun(deviceId, runReset, () => seq !== state.bootSeq) : undefined
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
       // Arm the network injection while nothing is running on the device yet — dyld reads the
       // environment at process start, so anything launched before this is unhooked for its whole life.
@@ -2672,10 +2674,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     switch (msg.type) {
       case 'device:boot': {
         // `external` and `automation` are added by the relay, never by the browser (see `DeviceBoot`).
-        const { deviceId, resetMode, acceptH264, secureContext, external, automation, serviceTier, runReset, observed, touchObservations } = msg.payload as { deviceId: string; resetMode?: string; acceptH264?: boolean; secureContext?: boolean; external?: boolean; automation?: boolean; serviceTier?: ServiceTier; runReset?: RunResetRequest; observed?: boolean; touchObservations?: boolean }
+        const { attachRunning, deviceId, resetMode, acceptH264, secureContext, external, automation, serviceTier, runReset, observed, touchObservations } = msg.payload as { attachRunning?: boolean; deviceId: string; resetMode?: string; acceptH264?: boolean; secureContext?: boolean; external?: boolean; automation?: boolean; serviceTier?: ServiceTier; runReset?: RunResetRequest; observed?: boolean; touchObservations?: boolean }
         const sessionId = msg.sessionId
         // `observed`: Flow Capture records this person. A relay that predates it sends none, and nobody is observed.
-        this.handleDeviceBoot(sessionId, deviceId, resetMode === 'full-erase', acceptH264 === true, { secureContext: !!secureContext, external: !!external }, msg.requestId, automation === true, serviceTier, runReset, observed === true, touchObservations === true)
+        this.handleDeviceBoot(sessionId, deviceId, resetMode === 'full-erase', acceptH264 === true, { secureContext: !!secureContext, external: !!external }, msg.requestId, automation === true, serviceTier, runReset, observed === true, touchObservations === true, attachRunning === true)
           .catch((e) => logger.error('handleDeviceBoot failed:', e))
         break
       }

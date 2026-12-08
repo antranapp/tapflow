@@ -27,6 +27,11 @@ import { toast } from 'sonner';
 import { dropCaptureSnapshot, viewerCaptureTap, type ViewerCaptureState } from '@/lib/flowCapture/viewerTap';
 import type { CaptureTap } from '@/lib/flowCapture/tap';
 import { ThumbnailRecorder } from '@/lib/flowCapture/thumbnails';
+import { useShareSession } from '@/hooks/useShareSession';
+import { CursorsLayer } from './share/CursorsLayer';
+import { PresenceBar } from './share/PresenceBar';
+import { ShareButton } from './share/ShareButton';
+import { shareEndText, shareRefusalText } from '@/lib/shareSession';
 
 // Its own chunk: the dialog brings flow-runner's engine and `yaml` with it, which a QA session that never captures does
 // not need (#1125).
@@ -55,10 +60,39 @@ interface Props {
   onSessionEnded?: (reason: SessionTerminatedReason | 'busy-elsewhere' | 'mac-overloaded') => void;
   /** See `SimulatorInfoCard.capturingSteps`. */
   capturingSteps?: boolean;
+  /** The relay announces `session-share`: this viewer offers Share. */
+  shareSupported?: boolean;
+  onShareOwnership?: (sessionId: string, shared: boolean) => void;
+  /** Join someone's shared session — the share link's page — instead of starting one. It sends `share:join` and never a
+   *  boot, an install or a reset: the device is running and the app is on it. `deviceId` and `buildId` then come from
+   *  the relay's `share:joined`. */
+  attach?: { token?: string };
 }
 
-export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios', buildId, resetMode, resume = false, onRecordingUploaded, onSessionEnded, capturingSteps }: Props) {
+export function DeviceViewer({ sessionId, deviceId: deviceIdProp, formFactor, platform = 'ios', buildId: buildIdProp, resetMode, resume = false, onRecordingUploaded, onSessionEnded, capturingSteps, shareSupported = false, onShareOwnership, attach }: Props) {
   const sendRef = useRef<(msg: BrowserToRelay) => boolean>(() => false);
+  // **A shared session (link + one driver).** What `share:joined` said the device and build are, for a viewer that
+  // joined by link and knew neither.
+  const [sharedDevice, setSharedDevice] = useState<{ deviceId: string; buildId?: number } | null>(null);
+  const deviceId = deviceIdProp || sharedDevice?.deviceId || '';
+  const buildId = buildIdProp ?? sharedDevice?.buildId;
+  const [shareSend] = useState(() => (msg: BrowserToRelay) => { sendRef.current(msg); });
+  const share = useShareSession({ sessionId, send: shareSend });
+  const { roleNow, handle: handleShare } = share;
+  // A link-joined viewer that held the device when the share was stopped keeps it as a plain session: its reconnect then
+  // joins the session, not a share that is gone. State for the render, a ref for the handlers.
+  const [kept, setKept] = useState(false);
+  const keptRef = useRef(false);
+  const evictedRef = useRef(false);
+  const isAttach = attach !== undefined;
+  const attachToken = attach?.token;
+  // **Watching someone else drive, as of the last message.** A link-joined page is a viewer from the start: the relay
+  // sends it the screen (and a `device:ready`) before the presence that names the driver, and installing on that ready
+  // would be refused — or, had it been allowed, would wipe the app under the person driving.
+  const viewingNow = useCallback(() => {
+    const role = roleNow();
+    return ((isAttach && !keptRef.current) || role.shared) && !role.driving;
+  }, [roleNow, isAttach]);
   // Flow Capture's dialog (#1125). Its listeners see every message for this session before this viewer's handling,
   // which returns early on the lifecycle frames a replay most needs to hear about (terminated, agent away, rebound).
   // The dialog's view of this viewer, made when the button is pressed (an object reading refs, made during render, is
@@ -289,6 +323,43 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
     if ('sessionId' in msg && msg.sessionId !== sessionId) return;
     for (const listener of captureListenersRef.current) listener(msg);
 
+    if (msg.type === 'share:presence') {
+      onShareOwnership?.(sessionId, true);
+      if (roleNow().driving && msg.driver !== msg.you) {
+        // Replies now go to the new driver. Release controls that would otherwise wait forever.
+        appLaunchIdsRef.current.clear();
+        openUrlIdsRef.current.clear();
+        appInstallIdsRef.current.clear();
+        setLaunching(false);
+        setInstalling(false);
+        setSwKeyboardPending(false);
+        if (kbdDeadlineRef.current) clearTimeout(kbdDeadlineRef.current);
+      }
+    }
+    if (msg.type === 'share:ended') {
+      onShareOwnership?.(sessionId, !msg.kept);
+      keptRef.current = msg.kept === true;
+      setKept(keptRef.current);
+      evictedRef.current = !keptRef.current;
+    }
+    if (msg.type === 'share:refused' && msg.request === 'share:join') evictedRef.current = true;
+    if (handleShare(msg)) return;
+    if (msg.type === 'share:joined') {
+      // **Joined as it is: no boot, no install.** The device is running and the app is on it, which is the whole promise
+      // of a shared link. A later install (a reconnect's) asks the relay to keep what is there.
+      appLogWatchRef.current = msg.capabilities.includes('app-log-watch');
+      rebindRef.current = { pending: 0, appInstalled: false };
+      bootIdsRef.current.clear();
+      resetSentRef.current = true;
+      keepInstalledRef.current = true;
+      setSharedDevice({ deviceId: msg.deviceId, ...(msg.buildId !== undefined ? { buildId: msg.buildId } : {}) });
+      setJoined(true);
+      setAgentAway(false);
+      setAgentCapabilities(msg.capabilities);
+      setInstalled(msg.buildId !== undefined || buildIdProp !== undefined);
+      return;
+    }
+
     if (msg.type === 'app:log') {
       if (msg.watchId !== undefined) {
         if (appLogQuietRef.current) return;
@@ -400,7 +471,8 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
       // only because a rebind cannot precede a join on the same mount — and would silently become
       // a wipe the day that stops holding.
       resetSentRef.current = true;
-      sendBoot('app-only');
+      // The relay restores a shared stream even if the driver changes during the rebind.
+      if (!roleNow().shared && !viewingNow()) sendBoot('app-only');
       // Only when the status card has not been saying it already — otherwise the toast lands at the
       // exact moment that message is replaced by the reconnect, saying the same thing twice.
       if (!wasAnnounced) toast.info('The agent restarted — reconnecting to the device.');
@@ -460,6 +532,8 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
       // Also while Flow Capture replays: its own inputs are answered here too, and it reports a refusal itself, inside
       // the dialog, where a toast would not be heard.
       if (agentAway || captureOpen) return;
+      // Someone took control between a pointer press and its end: the relay refused the rest, and the bar says who drives.
+      if (msg.reason === 'not-session-owner' && roleNow().shared) return;
       const { key, notice } = resolveInputError(msg.reason);
       // A reason this build does not know about is normalised away, and without this line it would
       // vanish with it: the tester correctly sees the conservative copy, but nobody can tell the
@@ -544,6 +618,13 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
       // reinstate the defect the replay exists to prevent.
       setDeviceReady(true);
       setBootWaiting(null);
+      // A viewer in a share installs nothing — the relay refuses it, and the app on the device is the session's.
+      // Before the correlator: the relay's own boot of a shared device answers with an id this viewer never sent.
+      if (roleNow().shared || viewingNow()) {
+        rebindRef.current = { pending: 0, appInstalled: false };
+        setInstalled(msg.payload?.cold !== true && buildId !== undefined);
+        return;
+      }
       // Everything below is a reaction to *our* boot, so it is gated. Absent is accepted, so what this
       // rejects is exactly one thing: a ready **carrying** an id that is not one this mount is waiting
       // for. That is a straggler from an earlier boot cycle, which would otherwise release the current
@@ -663,7 +744,7 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
           return;
       }
     }
-  }, [sessionId, buildId, onSessionEnded, resetMode, installed, agentAway, sendBoot, captureOpen, appLogFeed]);
+  }, [sessionId, buildId, buildIdProp, onSessionEnded, resetMode, installed, agentAway, sendBoot, captureOpen, appLogFeed, roleNow, handleShare, viewingNow, onShareOwnership]);
 
   const handleBinaryFrame = useCallback((data: ArrayBuffer) => {
     const envelope = parseEnvelopeHeader(data);
@@ -694,6 +775,8 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
   // of the screen each recorded step began on is taken in one place (1b-3b). The recorder decides from refs whether
   // the person is being recorded right now; the dialog's own replay is not (`captureOpen`).
   const send = useCallback((msg: BrowserToRelay) => {
+    // Window-level input listeners still run when their viewer subtree is inert.
+    if ((evictedRef.current || viewingNow()) && !msg.type.startsWith('share:')) return false;
     const sent = relaySend(msg);
     if (sent) thumbnailsRef.current?.note(msg);
     if (sent && (appLogWatchRef.current ? emptiesWatchedLog(msg) : endsShownLaunch(msg, appLogLaunchIdRef.current))) {
@@ -702,12 +785,24 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
       appLogFeed.handle({ kind: 'clear' });
     }
     return sent;
-  }, [relaySend, appLogFeed]);
+  }, [relaySend, appLogFeed, viewingNow]);
   useLayoutEffect(() => { sendRef.current = send; });
 
   useEffect(() => {
-    if (connected) send({ type: 'session:start', sessionId, clientKind: 'dashboard' });
-  }, [connected, send, sessionId]);
+    if (!connected || evictedRef.current) return;
+    // A page in a share joins it again on a reconnect: the relay refuses `session:start` while others are in.
+    if ((isAttach && !keptRef.current) || roleNow().shared) {
+      send({ type: 'share:join', sessionId, ...(attachToken && !roleNow().shared ? { token: attachToken } : {}) });
+    } else {
+      send({ type: 'session:start', sessionId, clientKind: 'dashboard' });
+    }
+  }, [connected, send, sessionId, isAttach, attachToken, roleNow]);
+
+  // Leaving the page leaves the share. A layout effect for `useAgentSession`'s reason: it must run before `useRelay`
+  // closes the socket. The QA page skips its separate shutdown for this shared session.
+  useLayoutEffect(() => () => {
+    if (roleNow().shared) sendRef.current({ type: 'share:leave', sessionId });
+  }, [sessionId, roleNow]);
 
   // Derive platform from chrome payload shape
   const sentIosChrome = chrome !== null && 'framePng' in chrome ? chrome as ChromeData : null;
@@ -855,6 +950,10 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
 
 
   const appLogsSupported = agentCapabilities.includes('app-logs');
+  const attachActive = isAttach && !kept;
+  const inShareNow = share.inShare || attachActive;
+  // Only the driver's controls take input. Before the relay has placed a link-joined page, it drives nothing either.
+  const readOnly = attachActive ? !share.isDriver : share.inShare && !share.isDriver;
   const commonProps = {
     sessionId, buildId, send, openUrl, launchApp, connected, joined,
     appLogFeed,
@@ -868,12 +967,15 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
     networkSupported: agentCapabilities.includes('network-control'),
     onRecordingUploaded,
     swKeyboardVisible, swKeyboardPending, onKbdToggle,
-    rebootPending, onReboot: reboot,
+    rebootPending,
+    // A restart shuts the device down, and in a shared session a shutdown is a leave: it would drop this page out.
+    onReboot: inShareNow ? undefined : reboot,
+    shareOverlay: share.inShare ? <CursorsLayer store={share.cursors} peers={share.peers} onLocalPointer={share.sendCursor} /> : undefined,
     restartButtonRef,
     capturingSteps,
     captureOpen,
     // Only with capturing on and a build: a capture replays against the build it was made with.
-    onCaptureFlow: capturingSteps && buildId !== undefined ? () => setCaptureTap(viewerCaptureTap({
+    onCaptureFlow: capturingSteps && buildId !== undefined && !inShareNow ? () => setCaptureTap(viewerCaptureTap({
       state: captureStateRef, send: sendRef, listeners: captureListenersRef, closeListeners: captureCloseListenersRef, surface: captureSurfaceRef,
       thumbnails: thumbnailsRef,
     })) : undefined,
@@ -886,6 +988,25 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
     capturingRef.current = capturingSteps === true;
     captureOpenRef.current = captureOpen;
   });
+
+  const shareEnded = !kept ? share.state.ended : null;
+  const joinRefusal = share.state.refusal?.request === 'share:join' ? share.state.refusal : null;
+  if (shareEnded || joinRefusal) {
+    return (
+      <div role="status" className="max-w-sm rounded-lg border bg-background p-6 text-center text-sm">
+        {shareEnded ? shareEndText(shareEnded) : joinRefusal ? shareRefusalText(joinRefusal.reason) : null}
+      </div>
+    );
+  }
+  const takeRefusal = share.state.refusal?.request === 'share:take' ? share.state.refusal : null;
+  const shareBar = (shareSupported || attachActive) && (share.inShare || !attachActive) ? (
+    <div className="flex flex-wrap items-center justify-center gap-3">
+      {share.state.presence && <PresenceBar presence={share.state.presence} onTake={share.take} />}
+      {/* The sharer keeps the controls wherever they are in the share — a page that came back by link included. */}
+      {((!attachActive && !share.inShare && deviceReady && (buildId === undefined || installed)) || share.isSharer) && <ShareButton sessionId={sessionId} share={share} />}
+      {takeRefusal && <p role="status" className="w-full text-center text-sm text-muted-foreground">{shareRefusalText(takeRefusal.reason)}</p>}
+    </div>
+  ) : null;
 
   // Before chrome arrives, show a phone skeleton + status card so the layout isn't empty
   if (!iosChrome && !androidChrome) {
@@ -903,6 +1024,8 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
     // parking worked. Nothing was gained for it: this region has no keyboard behaviour to offer, and
     // focus after a restart now returns to the button that started it.
     return (
+      <div className="flex flex-col items-center gap-3">
+      {shareBar}
       <div
         role="region"
         aria-label="Device screen"
@@ -945,15 +1068,22 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
           />
         </div>
       </div>
+      </div>
     );
   }
 
   const devPerfHookRef = import.meta.env.DEV ? perfHookRef : undefined;
 
   return (
-    <>
+    <div className="flex flex-col items-center gap-3">
+      {shareBar}
+      {/* **`inert` while someone else drives**: no pointer, key or focus reaches the controls, so nothing is sent for the
+          relay to refuse. One element whether or not it applies, so taking control never remounts the screen and its
+          decoder. `contents`, so it adds no box to the layout. */}
+      <div className="contents" inert={readOnly}>
       {iosChrome && <IOSViewer {...commonProps} chrome={iosChrome} formFactor={formFactor} postures={postures} perfHookRef={devPerfHookRef} onStreamSize={onStreamSize} />}
       {androidChrome && <AndroidViewer {...commonProps} androidButtons={androidChrome.buttons} screenWidth={androidChrome.screenWidth} screenHeight={androidChrome.screenHeight} cornerRadius={androidChrome.cornerRadius} postures={postures} streamRotation={androidChrome.streamRotation} bodyRotation={androidChrome.bodyRotation} perfHookRef={devPerfHookRef} />}
+      </div>
       {captureTap && (
         <Suspense fallback={null}>
           <FlowCaptureDialog tap={captureTap} returnFocusRef={captureButtonRef} onClose={() => setCaptureTap(null)} />
@@ -965,6 +1095,6 @@ export function DeviceViewer({ sessionId, deviceId, formFactor, platform = 'ios'
           <MetricsPanel pushRef={perfMetricsPushRef} />
         </>
       )}
-    </>
+    </div>
   );
 }

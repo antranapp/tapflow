@@ -159,5 +159,11 @@ export const INBOUND_DISPOSITION = {
   'watch:action': { at: 'useWatchSession' },
   'capture:observe-done': { ignored: 'Answers `capture:observe`, which only an MCP client may send (L6a); a person is observed by the boot.' },
   'capture:observe-error': { ignored: 'Answers `capture:observe`, which only an MCP client may send (L6a).' },
+  'share:opened': { at: 'useShareSession' },
+  'share:refused': { at: 'useShareSession, DeviceViewer' },
+  'share:joined': { at: 'DeviceViewer' },
+  'share:presence': { at: 'useShareSession, DeviceViewer' },
+  'share:peer-cursor': { at: 'useShareSession' },
+  'share:ended': { at: 'useShareSession, DeviceViewer' },
   'capture:observation': { ignored: 'Sent only to an MCP holder that armed observation (L6a), never to a dashboard.' },
 } satisfies Record<BrowserInbound['type'], Disposition>

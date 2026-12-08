@@ -7,11 +7,11 @@ import { randomUUID } from 'crypto'
 import type { Duplex } from 'stream'
 import { WebSocketServer, WebSocket } from 'ws'
 import { SessionManager, isAiClientKind } from './SessionManager.js'
-import type { AgentIdentity, InstalledBuild, Session } from './SessionManager.js'
+import type { AgentIdentity, InstalledBuild, ParticipantIdentity, ParticipantRecord, Session } from './SessionManager.js'
 import type { AgentResources } from './types.js'
 import type { DeviceDetails, UIElement } from './types.js'
 import type { ReachResult, SessionInfo, ReachTarget, RelayedTouchEnd, TouchLanding, TouchObservation } from '@tapflowio/protocol'
-import type { AdmissionRefusal, BootRefusalReason, ChromePayload, LeaseRefusalReason, InputErrorReason, KeyboardState, MacAdmission, RelayOutbound, PosturesPayload, WatchActionKind, WatchRefusal } from '@tapflowio/protocol'
+import type { AdmissionRefusal, BootRefusalReason, ChromePayload, LeaseRefusalReason, InputErrorReason, KeyboardState, MacAdmission, RelayOutbound, PosturesPayload, WatchActionKind, WatchRefusal, ShareRefused, ShareRefusal, SharePeerCursor } from '@tapflowio/protocol'
 import { gestureAction, keyForWatchers, pinchAction } from './lib/watchActions.js'
 import { HostBootGate, GATE_DEFAULTS, type BooterClass, type Effect, type GateEvent, type GateTiming } from './admission/HostBootGate.js'
 import { defaultCap, idleToFree, planCapacity, type CapacityDevice, type CapacityPlan } from './admission/capacity.js'
@@ -342,6 +342,13 @@ const SHUTDOWN_REQUESTER_TTL_MS = 35_000
  * boot may take, which is #588's question, not this one's.
  */
 const PENDING_BOOT_TTL_MS = 180_000
+/** Maximum intermediate cursor positions forwarded per socket per second. */
+const CURSOR_RATE_PER_S = 30
+/** Above this much buffered on a participant's socket, intermediate cursor positions yield to video. */
+const CURSOR_BACKPRESSURE_BYTES = 256 * 1024
+/** What a person is told when something they ask would wipe the app while teammates are in the session. */
+const SHARED_BOOT_UNSUPPORTED = 'Update the device agent to restore a shared stream safely.'
+const STOP_SHARING_FIRST = 'Stop sharing first: this would reset the app for everyone in the session.'
 /** The requests a rebind strands and the relay answers (#885, #1139): each with the reply its waiter reads. */
 type PendingErrorType = 'device:boot-error' | 'device:keyboard-set-error' | 'device:run-reset-error'
 /** Said when a session ends with a shutdown unanswered — which is not the same as the shutdown failing. */
@@ -452,6 +459,12 @@ export class RelayServer {
    * the relay's Mac reaches loopback without a credential, and watching shows a device's screen.
    */
   private mayWatch = new WeakMap<WebSocket, boolean>()
+  /** Per-socket token buckets for `share:cursor` (`CURSOR_RATE_PER_S`). The final position is retained when a move is skipped. */
+  private cursorBuckets = new Map<WebSocket, { tokens: number; at: number }>()
+  // A late joiner or a congested peer may have missed even a movement the relay sent.
+  private readonly cursorTail = new WeakMap<ParticipantRecord, SharePeerCursor>()
+
+  private readonly now: () => number
   /** Unlike `idrRequesters` these hold a timer, which is why the value is not a bare closure — see
    *  `forgetSessionState`. */
   private networkStateRequesters = new Map<string, TrailingRequester>()
@@ -593,7 +606,7 @@ export class RelayServer {
     errorType: PendingErrorType
   }>()
 
-  constructor(private readonly options: { port: number; publicDir?: string; uploadsDir?: string; idleTimeoutMs?: number; wsBackpressureBytes?: number; screenshotTimeoutMs?: number; uiTreeTimeoutMs?: number; trustedProxies?: string[]; corsOrigins?: string[]; tls?: { cert: string; key: string }; agentGraceMs?: number; pendingBootTtlMs?: number; bootGate?: Partial<GateTiming>; evictionGraceMs?: number; tunnel?: TunnelRuntime; tunnelPort?: number; launchDefaults?: LaunchDefaults }) {
+  constructor(private readonly options: { port: number; publicDir?: string; uploadsDir?: string; idleTimeoutMs?: number; wsBackpressureBytes?: number; screenshotTimeoutMs?: number; uiTreeTimeoutMs?: number; trustedProxies?: string[]; corsOrigins?: string[]; tls?: { cert: string; key: string }; agentGraceMs?: number; pendingBootTtlMs?: number; bootGate?: Partial<GateTiming>; evictionGraceMs?: number; tunnel?: TunnelRuntime; tunnelPort?: number; launchDefaults?: LaunchDefaults; now?: () => number }) {
     // 0 on both sides is two ephemeral ports, which is what the tests ask for.
     if (options.tunnelPort !== undefined && options.tunnelPort !== 0 && options.tunnelPort === options.port) {
       throw new Error(`The tunnel port (${options.tunnelPort}) must differ from the relay port. Set TAPFLOW_TUNNEL_PORT to another port.`)
@@ -616,6 +629,7 @@ export class RelayServer {
     const graceUsable = Number.isFinite(graceEnv) && graceEnv >= 0
     this.agentGraceMs = options.agentGraceMs ?? (graceUsable ? graceEnv : DEFAULT_AGENT_GRACE_MS)
     this.pendingBootTtlMs = options.pendingBootTtlMs ?? PENDING_BOOT_TTL_MS
+    this.now = options.now ?? Date.now
     this.evictionGraceMs = options.evictionGraceMs ?? EVICTION_GRACE_MS
     this.bootGate = new HostBootGate<HeldBoot>(() => Date.now(), { ...GATE_DEFAULTS, ...options.bootGate })
     // Say so rather than only documenting it. Both times this parsing was wrong the symptom was
@@ -633,11 +647,20 @@ export class RelayServer {
     }
     this.sessions = new SessionManager({
       idleTimeoutMs: options.idleTimeoutMs,
+      now: this.now,
       // Before the sockets are forgotten, so each one is told why its picture stopped.
       onWatchersEvicted: (sessionId, sockets, reason) => {
         for (const w of sockets) {
           this.forgetWatcherDropper(w, sessionId)
           this.sendTo(w, { type: 'watch:ended', sessionId, reason })
+        }
+      },
+      // The same, for the people of a shared session: told why before they are forgotten.
+      onParticipantsEvicted: (sessionId, sockets, reason) => {
+        for (const w of sockets) {
+          this.forgetWatcherDropper(w, sessionId)
+          this.cursorBuckets.delete(w)
+          this.sendTo(w, { type: 'share:ended', sessionId, reason })
         }
       },
     })
@@ -1488,8 +1511,9 @@ export class RelayServer {
         const session = this.sessions.getByStreamSocket(ws)
         if (!session) return
         // **Not gated on the holder.** Watchers keep receiving frames while the holder is away inside its
-        // reconnect grace, which is when `browserSocket` is null.
-        const watchers = this.sessions.watchersOf(session.id)
+        // reconnect grace, which is when `browserSocket` is null. A shared session's viewers are sent frames the
+        // same way, and on the same terms: their own sender, no IDR on their drop, no audio.
+        const watchers = this.viewersOf(session.id)
         // A holder that said it does not read the stream (`stream: false`) is sent nothing: the MCP server and a
         // runner that is not recording discard every frame, and an iOS session is ~34 Mbit/s of JPEG to do it with.
         const holder = session.holderStream ? session.browserSocket : null
@@ -1629,6 +1653,7 @@ export class RelayServer {
       // A watcher leaving changes nothing for the session it watched — no release, no timer, no IDR.
       this.sessions.removeWatcherSocket(ws)
       this.watcherDroppers.delete(ws)
+      this.cursorBuckets.delete(ws)
 
       // Browser socket disconnected → release **every** session it held, each with its own idle timer.
       //
@@ -1641,6 +1666,9 @@ export class RelayServer {
       // client, and a timer armed on the way out survives the promise `stop()` resolves. That was one
       // stray timer per relay before this loop and is one per held session after it.
       if (this.stopping) return
+      // Out of every shared session first: the driver of one leaves its seat empty for the others rather than starting
+      // the countdown, which the loop below would do. A session left this way is no longer this socket's to release.
+      for (const id of this.sessions.sharedSessionsOf(ws)) this.leaveShared(id, ws)
       for (const held of this.sessions.getByBrowserSocket(ws)) {
         this.disarmObserve(held)
         this.sessions.clearBrowser(held.id, () => this.idleShutdown(held.id))
@@ -1818,7 +1846,7 @@ export class RelayServer {
             this.sessions.list(this.ownerOf(ws), (holder) => this.isAlive(holder), (group) => this.macAdmission(group), this.userOf(ws)),
             this.userOf(ws),
           ),
-          features: ['device-lease', 'launch-options', 'capture-observe'],
+          features: ['device-lease', 'launch-options', 'capture-observe', 'session-share'],
         })
         break
       }
@@ -1836,6 +1864,13 @@ export class RelayServer {
         break
       }
       case 'watch:start':      this.handleWatchStart(ws, msg); break
+      case 'share:open':       this.handleShareOpen(ws, msg); break
+      case 'share:join':       this.handleShareJoin(ws, msg); break
+      case 'share:leave':      this.handleShareLeave(ws, msg.sessionId); break
+      case 'share:take':       this.handleShareTake(ws, msg); break
+      case 'share:rotate':     this.handleShareRotate(ws, msg); break
+      case 'share:close':      this.handleShareClose(ws, msg); break
+      case 'share:cursor':     this.handleShareCursor(ws, msg); break
       // Unanswered, like `session:leave`: nobody waits on it, and closing the socket does the same.
       case 'watch:stop': {
         if (this.sessions.removeWatcher(msg.sessionId, ws)) this.forgetWatcherDropper(ws, msg.sessionId)
@@ -1860,6 +1895,10 @@ export class RelayServer {
       // no in-repo sender at all, so it would be a reply to nobody.
       case 'session:end': {
         const ended = this.sessions.get(msg.sessionId)
+        if (ended?.share) {
+          this.leaveShared(ended.id, ws)
+          break
+        }
         if (this.ownsSession(ws, ended)) {
           // Silently: the holder ended it, and the shutdown may still complete on the device — saying it
           // failed would be a guess. The caller keeps its own deadline, as it did before #567.
@@ -1870,6 +1909,10 @@ export class RelayServer {
       }
       case 'session:leave': {
         const leaving = this.sessions.get(msg.sessionId)
+        if (leaving?.share) {
+          this.leaveShared(leaving.id, ws)
+          break
+        }
         if (this.ownsSession(ws, leaving)) {
           // An automation client that stopped a person's idle countdown by joining starts it again by leaving;
           // otherwise a leave keeps the device up, as it always has (a CI job reuses the device it left).
@@ -1969,6 +2012,12 @@ export class RelayServer {
         this.gateEvent({ kind: 'boot-error', sessionId: msg.sessionId, requestId: msg.requestId })
         const session = this.sessions.get(msg.sessionId)
         if (session) this.undoLastBoot(session, msg.requestId)
+        if (session?.share && session.bootArmed?.relayAttach && session.bootArmed.requestId === msg.requestId) {
+          for (const participant of this.sessions.participantsOf(session.id)) {
+            this.sendTo(participant, { type: 'device:boot-error', sessionId: session.id, message: String(raw.message) })
+          }
+          break
+        }
         if (session?.browserSocket?.readyState === WebSocket.OPEN) {
           // `reason` is the relay's word that the Mac is busy, and clients wait out any frame carrying one. An agent's
           // boot failure is a failure, so a `reason` an agent put on it does not reach them.
@@ -2203,6 +2252,25 @@ export class RelayServer {
           })
           break
         }
+        // **A shared session's device stays on while its people are in it.** The dashboard shuts the device down on
+        // Back and on unmount, from a socket that may not be the one in the session; from one of the session's own
+        // clients that is a leave, and from anyone else it is refused — an empty driver seat is not an unheld device.
+        if (session && this.sessions.participantsOf(session.id).length > 0) {
+          const mine = this.sessions.participant(session.id, ws) ? ws : this.sessions.participantsOf(session.id)
+            .find((p) => this.sessions.participant(session.id, p)?.ownerKey === this.ownerOf(ws))
+          if (mine) this.leaveShared(session.id, mine)
+          if (!mine || msg.requestId !== undefined) {
+            this.sendTo(ws, {
+              type: 'device:shutdown-error',
+              sessionId: msg.sessionId,
+              ...(msg.requestId === undefined ? {} : { requestId: msg.requestId }),
+              message: mine
+                ? 'You left the shared session. The device stays on for the others in it.'
+                : 'This device is shared and people are using it.',
+            })
+          }
+          break
+        }
         if (session && !this.mayShutDown(ws, session)) {
           this.sendTo(ws, {
             type: 'device:shutdown-error',
@@ -2280,7 +2348,9 @@ export class RelayServer {
         // Verbatim forward like `open-url`, so the correlator rides for free; the door check and the echo
         // are the same two lines.
         const target = this.dispatchTarget(ws, msg.sessionId)
-        if (target.ok) {
+        if (target.ok && target.session.share) {
+          this.sendTo(ws, { type: 'app:clear-state-error', sessionId: msg.sessionId, requestId: msg.requestId, message: STOP_SHARING_FIRST })
+        } else if (target.ok) {
           this.appLogLaunches.delete(target.session.id)
           target.session.agentSocket.send(JSON.stringify(msg))
           this.captures.recordInput(target.session.id, captureHolder(target.session), msg)
@@ -2318,7 +2388,9 @@ export class RelayServer {
         // every app's privacy grants — which `dispatchTarget`'s ownership check already limits to them. Not recorded in
         // the capture (a replay holds it paused), and shown to watchers as the app being cleared when it names one.
         const target = this.dispatchTarget(ws, msg.sessionId)
-        if (target.ok && hasCapability(target.session.agentCapabilities, 'run-reset')) {
+        if (target.ok && target.session.share) {
+          this.sendTo(ws, { type: 'device:run-reset-error', sessionId: msg.sessionId, requestId: msg.requestId, message: STOP_SHARING_FIRST })
+        } else if (target.ok && hasCapability(target.session.agentCapabilities, 'run-reset')) {
           this.rememberBoot(msg.sessionId, msg.requestId, target.session.agentSocket, 'device:run-reset-error')
           // iOS uninstalls the apps and installs them again, and an install that fails leaves none: the record must
           // not answer the next install as already done, as a run reset's boot does not (pre-PR review of #1139).
@@ -2654,6 +2726,18 @@ export class RelayServer {
       this.gateEvent({ kind: 'boot-error', sessionId: msg.sessionId, requestId: msg.requestId })
       return
     }
+    // Sharing may have started while the host gate held this boot.
+    if (boot.session.share) {
+      if (!hasCapability(boot.session.agentCapabilities, 'attach-running')) {
+        this.sendTo(ws, { type: 'device:boot-error', sessionId: msg.sessionId, requestId: msg.requestId, message: SHARED_BOOT_UNSUPPORTED })
+        this.gateEvent({ kind: 'boot-error', sessionId: msg.sessionId, requestId: msg.requestId })
+        return
+      }
+      Object.assign(msg.payload, { attachRunning: true, deviceId: boot.session.deviceId })
+      delete msg.payload.serviceTier
+      msg.payload.resetMode = 'app-only'
+      delete msg.payload.runReset
+    }
     if (cost === 'cold') {
       const s = boot.session
       // A boot still out keeps the value from before it: `prev` may itself be absent, which is the answer, not a gap.
@@ -2674,6 +2758,7 @@ export class RelayServer {
     // (`device:ready`). Here, where the boot goes: one refused never reaches the agent and must not replace the snapshot
     // of one that did (CodeRabbit, #1243).
     boot.session.bootArmed = { requestId: msg.requestId, sent: (msg.payload as Record<string, unknown>)['observed'] === true }
+    boot.session.bootPayload = { ...msg.payload }
     // The parse product, so a key a viewer appended from devtools is gone before the agent sees it.
     boot.session.agentSocket.send(JSON.stringify(msg))
   }
@@ -2959,6 +3044,8 @@ export class RelayServer {
         this.sendTo(s.browserSocket, { type: 'session:rebound', sessionId, capabilities: msg.capabilities ?? [] })
       }
       this.tellWatchers(sessionId, { type: 'session:rebound', sessionId, capabilities: msg.capabilities ?? [] })
+      // The driver can leave or change before it reads the rebound. Start the shared stream once here.
+      if (s?.share) this.rebootShared(s)
     }
     // After the rebound frames, so the client records `needsReboot` before the error below
     // arrives and classifies it with the cause attached. Only boots tied to the replaced
@@ -3056,6 +3143,13 @@ export class RelayServer {
         message: boot.message,
       })
       return
+    }
+    // **While shared, no boot resets anything**, whoever sends it and whatever it asks: a full erase or a run reset
+    // would wipe the app under everyone looking at it. Rewritten rather than refused, because the boot itself is
+    // needed — it is how a driver's viewer picks the stream up again after a reconnect or an agent restart.
+    if (boot.session.share) {
+      msg.payload.resetMode = 'app-only'
+      delete msg.payload.runReset
     }
     // Tag the boot with whether the viewer is external (public IP) so the agent can pick the
     // downscale tier. The browser already reports secureContext in the payload.
@@ -3159,7 +3253,7 @@ export class RelayServer {
     for (const s of ofPlatform) {
       if (s.agentSocket.readyState !== WebSocket.OPEN) continue
       if (s.deviceGone) continue
-      if (s.owner !== null || this.sessions.watchersOf(s.id).length > 0) continue
+      if (this.sessions.isHeld(s) || this.sessions.watchersOf(s.id).length > 0) continue
       if (s.evictingAt !== undefined && now - s.evictingAt < this.evictionGraceMs) continue
       if (s.lastBootPending !== undefined) continue
       // A person's idle countdown: theirs to come back to. Leasing it would wipe it with the run's reset.
@@ -3272,6 +3366,13 @@ export class RelayServer {
       this.isAlive(session.browserSocket)
     ) {
       this.sendTo(ws, { type: 'error', sessionId: msg.sessionId, message: 'Session busy', reason: 'session-busy' })
+      return
+    }
+    // A shared session is joined through its link (`share:join`), never here — not by its own people either, since
+    // `join()` would hand them a boot and an install. Answered before the resource gate for the reason above:
+    // `join()` refuses it anyway, and the caller should hear "in use", not "this Mac is exhausted".
+    if (this.sessions.participantsOf(session.id).length > 0) {
+      this.sendTo(ws, { type: 'error', sessionId: msg.sessionId, message: 'This session is shared. Open its link to join it.', reason: 'session-busy' })
       return
     }
     // Read before the resource gate, and answered before it too. The gate would otherwise read the
@@ -3413,6 +3514,263 @@ export class RelayServer {
     }
   }
 
+  // ── session sharing (`share:*`) ─────────────────────────────────────────────
+
+  /** Who a socket is, as a participant: the same identity a `session:start` from it would bind. */
+  private participantIdentity(ws: WebSocket): ParticipantIdentity {
+    const record = this.ownerRecord(ws)
+    return { ownerKey: record.key, user: record.user, minted: record.minted, label: this.holderLabel(ws), name: this.personName(ws) }
+  }
+
+  private shareUrlField(sessionId: string, token: string): { shareUrl?: string } {
+    const base = forTeammates(resolvePublicBaseUrl(config, this.options.tunnel))
+    return base === null ? {} : { shareUrl: `${base}/app-center/session/${encodeURIComponent(sessionId)}?t=${encodeURIComponent(token)}` }
+  }
+
+  private refuseShare(ws: WebSocket, sessionId: string, request: ShareRefused['request'], reason: ShareRefusal, message: string): void {
+    this.sendTo(ws, { type: 'share:refused', sessionId, request, reason, message })
+  }
+
+  /** Tell every participant who is in and who drives, each with their own id. */
+  private broadcastPresence(sessionId: string): void {
+    const presence = this.sessions.presence(sessionId)
+    if (!presence) return
+    const sharerUser = this.sessions.get(sessionId)?.share?.sharerUser
+    for (const w of this.sessions.participantsOf(sessionId)) {
+      const me = this.sessions.participant(sessionId, w)
+      if (me) this.sendTo(w, { type: 'share:presence', sessionId, you: me.id, isSharer: me.user === sharerUser, ...presence })
+    }
+  }
+
+  private handleShareOpen(ws: WebSocket, msg: Inbound<'share:open'>): void {
+    const session = this.sessions.get(msg.sessionId)
+    if (!session) return this.refuseShare(ws, msg.sessionId, 'share:open', 'session-not-found', 'Session not found')
+    // **The sharer asking from inside the share gets the link it already has**, driving or not: a sharer who left and
+    // came back through the link is a viewer there, and still the one who may reset or stop the share. Changes nothing.
+    if (!this.mayWatch.get(ws)) return this.refuseShare(ws, session.id, 'share:open', 'not-permitted', 'Sign in to share this session.')
+    const me = this.sessions.participant(session.id, ws)
+    if (session.share && me && session.share.sharerUser === me.user) {
+      this.sendTo(ws, { type: 'share:opened', sessionId: session.id, token: session.share.token, ...this.shareUrlField(session.id, session.share.token) })
+      return
+    }
+    // A person's session only, and only by whoever holds it — from any of their sockets, as every other command.
+    if (!this.ownsSession(ws, session) || !session.browserSocket) {
+      return this.refuseShare(ws, msg.sessionId, 'share:open', 'not-permitted', 'Only the person using the device can share it.')
+    }
+    if (isAiClientKind(session.holderKind)) {
+      return this.refuseShare(ws, msg.sessionId, 'share:open', 'not-shareable', 'A session an AI client holds is watched, not shared.')
+    }
+    if (!session.share && (!session.readySent || session.pendingInstall || [...this.pendingBoots.values()].some((p) => p.sessionId === session.id))) {
+      return this.refuseShare(ws, session.id, 'share:open', 'busy-switching', 'Wait for the device to finish starting or installing.')
+    }
+    const share = this.sessions.openShare(session.id, session.browserSocket, this.participantIdentity(ws))
+    if (!share) return this.refuseShare(ws, msg.sessionId, 'share:open', 'not-permitted', 'Only the person using the device can share it.')
+    this.sendTo(ws, { type: 'share:opened', sessionId: session.id, token: share.token, ...this.shareUrlField(session.id, share.token) })
+    this.broadcastPresence(session.id)
+  }
+
+  /**
+   * Admit `ws` to a shared session, or say why not. **Nothing here reaches the device**: no `join()`, no boot, no
+   * install. The joiner is sent the session's cached state, as a re-joining viewer is, and one throttled keyframe.
+   */
+  private handleShareJoin(ws: WebSocket, msg: Inbound<'share:join'>): void {
+    const refuse = (reason: ShareRefusal, message: string) => this.refuseShare(ws, msg.sessionId, 'share:join', reason, message)
+    // Authentication decides, as for a watch: a cookie or a remote PAT with `view`, never an anonymous loopback socket.
+    if (!this.mayWatch.get(ws)) return refuse('not-permitted', 'Sign in to join a shared session.')
+    const session = this.sessions.get(msg.sessionId)
+    if (!session?.share) return refuse('session-not-found', 'This session is not shared any more.')
+    const joined = this.sessions.joinShare(session.id, ws, this.participantIdentity(ws), msg.token)
+    if (!joined.ok) {
+      if (joined.failure === 'bad-token') return refuse('bad-token', 'This link no longer works. Ask for a new one.')
+      if (joined.failure === 'full') return refuse('participants-full', 'This session already has as many people as it allows.')
+      return refuse('session-not-found', 'This session is not shared any more.')
+    }
+    this.sendTo(ws, {
+      type: 'share:joined', sessionId: session.id, deviceId: session.deviceId,
+      capabilities: session.agentCapabilities ?? [],
+      ...(session.installed ? { buildId: session.installed.buildId } : {}),
+    })
+    this.broadcastPresence(session.id)
+    if (session.agentSocket.readyState !== WebSocket.OPEN) {
+      this.sendTo(ws, { type: 'session:agent-away', sessionId: session.id })
+      return
+    }
+    if (session.chromeData) this.sendTo(ws, { type: 'session:chrome', sessionId: session.id, payload: session.chromeData })
+    if (session.deviceInfo) this.sendTo(ws, { type: 'session:deviceInfo', sessionId: session.id, payload: session.deviceInfo })
+    if (session.postures) this.sendTo(ws, { type: 'device:postures', sessionId: session.id, payload: session.postures })
+    if (session.readySent) {
+      this.sendTo(ws, { type: 'device:ready', payload: { deviceId: session.deviceId } })
+      this.idrRequester(session.id)()
+    }
+  }
+
+  private handleShareLeave(ws: WebSocket, sessionId: string): void {
+    this.leaveShared(sessionId, ws)
+  }
+
+  /** `ws` is out of the shared session: a leave, its socket closing, or its client's shutdown. */
+  private leaveShared(sessionId: string, ws: WebSocket): void {
+    const session = this.sessions.get(sessionId)
+    if (!session) return
+    const wasDriver = session.browserSocket === ws
+    if (wasDriver) this.releaseSharedGesture(session)
+    if (!this.sessions.leaveShare(sessionId, ws, () => this.idleShutdown(sessionId))) return
+    this.forgetWatcherDropper(ws, sessionId)
+    if (wasDriver) {
+      this.disarmObserve(session)
+      // The holder's sender held its drop state; whoever drives next starts clean.
+      this.droppers.delete(sessionId)
+      this.gateEvent({ kind: 'browser-closed', sessionId })
+    }
+    this.broadcastPresence(sessionId)
+  }
+
+  /**
+   * Take control. Refused while a boot or an install is in flight: its answer goes to whoever drives when it lands,
+   * and a mount that did not ask for it would drop it — leaving the one that did waiting for good.
+   */
+  private handleShareTake(ws: WebSocket, msg: Inbound<'share:take'>): void {
+    const session = this.sessions.get(msg.sessionId)
+    if (!session?.share || !this.sessions.participant(session.id, ws)) {
+      return this.refuseShare(ws, msg.sessionId, 'share:take', 'session-not-found', 'You are not in this shared session.')
+    }
+    if (session.browserSocket === ws) return this.broadcastPresence(session.id)
+    const now = this.now()
+    const bootOut = [...this.pendingBoots.values()].some((p) => p.sessionId === session.id)
+    const installOut = session.pendingInstall !== undefined && now - (session.pendingInstall.sentAt ?? 0) < this.pendingBootTtlMs
+    if (bootOut || installOut) {
+      return this.refuseShare(ws, msg.sessionId, 'share:take', 'busy-switching', 'The device is busy starting or installing. Try again in a moment.')
+    }
+    this.handOverShared(session, ws)
+  }
+
+  /** Make participant `ws` the driver, and put right everything that was keyed on the previous one. */
+  private handOverShared(session: Session, ws: WebSocket): void {
+    const previousUser = session.ownerUser
+    this.releaseSharedGesture(session)
+    const result = this.sessions.handOver(session.id, ws)
+    if (!result) return
+    // The holder's sender kept the previous driver's drop state; the new one starts on a keyframe.
+    this.droppers.delete(session.id)
+    this.forgetWatcherDropper(ws, session.id)
+    this.idrRequester(session.id)()
+    // A capture records one person's inputs; another person's are not theirs to keep.
+    if (previousUser !== session.ownerUser) this.captures.seal(session.id)
+    this.syncAppLogWatch(session)
+    this.broadcastPresence(session.id)
+  }
+
+  private releaseSharedGesture(session: Session): void {
+    const { gesture, pinch } = session
+    // A touch the previous driver had down is lifted, so the new driver does not start inside someone else's drag.
+    // The cancel first (#1115): an agent that knows it lifts there and injects nothing for the end; one that does not
+    // completes the gesture with the end, which is what any client leaving mid-gesture already sends.
+    if (gesture && session.agentSocket.readyState === WebSocket.OPEN) {
+      session.agentSocket.send(JSON.stringify({ type: 'input:touch:cancel', sessionId: session.id }))
+      session.agentSocket.send(JSON.stringify({ type: 'input:touch:end', sessionId: session.id, requestId: randomUUID(), payload: gesture.last }))
+    }
+    if (pinch && session.agentSocket.readyState === WebSocket.OPEN) {
+      session.agentSocket.send(JSON.stringify({ type: 'input:pinch:end', sessionId: session.id, requestId: randomUUID() }))
+    }
+  }
+
+  private handleShareRotate(ws: WebSocket, msg: Inbound<'share:rotate'>): void {
+    const session = this.sessions.get(msg.sessionId)
+    if (!session?.share) return this.refuseShare(ws, msg.sessionId, 'share:rotate', 'session-not-found', 'This session is not shared.')
+    if (session.share.sharerUser !== this.userOf(ws)) {
+      return this.refuseShare(ws, msg.sessionId, 'share:rotate', 'not-permitted', 'Only the person who shared it can change its link.')
+    }
+    const token = this.sessions.rotateShare(session.id)
+    if (!token) return
+    const recipients = new Set([ws])
+    for (const participant of this.sessions.participantsOf(session.id)) {
+      if (this.userOf(participant) === session.share.sharerUser) recipients.add(participant)
+    }
+    const opened = { type: 'share:opened' as const, sessionId: session.id, token, ...this.shareUrlField(session.id, token) }
+    for (const recipient of recipients) this.sendTo(recipient, opened)
+  }
+
+  private handleShareClose(ws: WebSocket, msg: Inbound<'share:close'>): void {
+    const session = this.sessions.get(msg.sessionId)
+    if (!session?.share) return this.refuseShare(ws, msg.sessionId, 'share:close', 'session-not-found', 'This session is not shared.')
+    if (session.share.sharerUser !== this.userOf(ws)) {
+      return this.refuseShare(ws, msg.sessionId, 'share:close', 'not-permitted', 'Only the person who shared it can stop sharing.')
+    }
+    const before = session.browserSocket
+    const keeper = this.sessions.participant(session.id, ws) ? ws : this.sessions.participantsOf(session.id).find((p) => this.sessions.participant(session.id, p)?.user === session.share?.sharerUser)
+    if (before && before !== keeper) this.releaseSharedGesture(session)
+    const previousUser = session.ownerUser
+    this.sessions.closeShare(session.id, this.sessions.participant(session.id, ws) ? ws : null, () => this.idleShutdown(session.id))
+    // Only the new owner receives kept, including when another participant was driving.
+    if (session.browserSocket) this.sendTo(session.browserSocket, { type: 'share:ended', sessionId: session.id, reason: 'share-closed', kept: true })
+    if (session.browserSocket !== before) {
+      this.droppers.delete(session.id)
+      if (session.browserSocket) {
+        this.forgetWatcherDropper(session.browserSocket, session.id)
+        this.idrRequester(session.id)()
+      }
+      if (previousUser !== session.ownerUser) this.captures.seal(session.id)
+      this.syncAppLogWatch(session)
+    }
+  }
+
+  /** Intermediate moves yield to video. A departure flushes the final position and hide in socket order. */
+  private handleShareCursor(ws: WebSocket, msg: Inbound<'share:cursor'>): void {
+    const me = this.sessions.participant(msg.sessionId, ws)
+    if (!me) return
+    const out: SharePeerCursor = {
+      type: 'share:peer-cursor', sessionId: msg.sessionId, from: me.id, x: msg.x, y: msg.y,
+      ...(msg.space ? { space: msg.space } : {}), ...(msg.hidden ? { hidden: true as const } : {}),
+    }
+    if (msg.hidden) {
+      const tail = this.cursorTail.get(me)
+      if (tail === undefined) return
+      this.cursorTail.delete(me)
+      for (const peer of this.sessions.participantsOf(msg.sessionId)) {
+        if (peer === ws) continue
+        this.sendTo(peer, tail)
+        this.sendTo(peer, out)
+      }
+      return
+    }
+    const now = this.now()
+    const bucket = this.cursorBuckets.get(ws) ?? { tokens: CURSOR_RATE_PER_S, at: now }
+    bucket.tokens = Math.min(CURSOR_RATE_PER_S, bucket.tokens + ((now - bucket.at) / 1000) * CURSOR_RATE_PER_S)
+    bucket.at = now
+    this.cursorBuckets.set(ws, bucket)
+    this.cursorTail.set(me, out)
+    if (bucket.tokens < 1) return
+    bucket.tokens -= 1
+    for (const peer of this.sessions.participantsOf(msg.sessionId)) {
+      if (peer !== ws && peer.bufferedAmount <= CURSOR_BACKPRESSURE_BYTES) this.sendTo(peer, out)
+    }
+  }
+
+  /**
+   * Restore the shared stream after the agent restarts, regardless of who currently drives.
+   * The boot the relay last sent, as an `app-only` boot: never a reset. **Not through the boot gate**: the gate
+   * paces cold boots on a Mac, and this device was up a moment ago — the agent restarting leaves the simulator or
+   * emulator running. Its `device:ready` goes to the session's viewers like any other.
+   */
+  private rebootShared(session: Session): void {
+    const payload = session.bootPayload
+    if (!payload || session.agentSocket.readyState !== WebSocket.OPEN) return
+    const requestId = randomUUID()
+    if (!hasCapability(session.agentCapabilities, 'attach-running')) {
+      for (const participant of this.sessions.participantsOf(session.id)) {
+        this.sendTo(participant, { type: 'device:boot-error', sessionId: session.id, message: SHARED_BOOT_UNSUPPORTED })
+      }
+      return
+    }
+    const boot = { ...payload, deviceId: session.deviceId, resetMode: 'app-only' as const, attachRunning: true }
+    delete boot.serviceTier
+    delete (boot as Record<string, unknown>)['runReset']
+    this.rememberBoot(session.id, requestId, session.agentSocket)
+    this.sessions.noteBootSent(session.id)
+    session.bootArmed = { requestId, relayAttach: true, sent: (boot as Record<string, unknown>)['observed'] === true }
+    session.agentSocket.send(JSON.stringify({ type: 'device:boot', sessionId: session.id, requestId, payload: boot }))
+  }
+
   /**
    * Admit `ws` as a read-only watcher, or say why not. The order of the refusals is the order a viewer
    * can act on them: a connection that may never watch is told so before it learns anything about the
@@ -3472,7 +3830,7 @@ export class RelayServer {
    * learn what the agent is doing on a channel it was never admitted to.
    */
   private forwardToWatchers(sessionId: string, raw: Readonly<Record<string, unknown>>): void {
-    const watchers = this.sessions.watchersOf(sessionId)
+    const watchers = this.viewersOf(sessionId)
     if (watchers.length === 0) return
     const frame = JSON.stringify(raw)
     for (const w of watchers) if (w.readyState === WebSocket.OPEN) w.send(frame)
@@ -3513,14 +3871,25 @@ export class RelayServer {
   }
 
   private tellWatchersAction(sessionId: string, action: WatchActionKind): void {
-    const watchers = this.sessions.watchersOf(sessionId)
+    const watchers = this.viewersOf(sessionId)
     if (watchers.length === 0) return
     for (const w of watchers) this.sendTo(w, { type: 'watch:action', sessionId, at: Date.now(), action })
   }
 
   /** The relay-originated half of what watchers hear: holder left, agent away, agent rebound. */
   private tellWatchers(sessionId: string, msg: RelayOutbound): void {
-    for (const w of this.sessions.watchersOf(sessionId)) this.sendTo(w, msg)
+    for (const w of this.viewersOf(sessionId)) this.sendTo(w, msg)
+  }
+
+  /**
+   * Everyone who sees the session without driving it: its watchers (an AI client's session), or the participants of a
+   * shared one other than the driver. The two never overlap — a watch is admitted only to an AI client's session and a
+   * share only to a person's — so this is one allowlist with two kinds of reader, and what reaches either is the same.
+   */
+  private viewersOf(sessionId: string): WebSocket[] {
+    const session = this.sessions.get(sessionId)
+    const viewers = this.sessions.participantsOf(sessionId).filter((w) => w !== session?.browserSocket)
+    return viewers.length === 0 ? this.sessions.watchersOf(sessionId) : [...this.sessions.watchersOf(sessionId), ...viewers]
   }
 
   /** What to call a person to their teammates (#1087): their display name, else the part of the email before `@` —
@@ -3649,7 +4018,7 @@ export class RelayServer {
         automated: s.lastBoot?.booterClass === 'automated' && (s.deviceStatus === 'booted' || s.evictingAt !== undefined || s.lastBootPending !== undefined),
         booted: (s.deviceStatus === 'booted' || s.evictingAt !== undefined) && s.lastBootPending === undefined,
         // A device waiting for a person to come back is theirs too, as the lease treats a person's countdown (#1087).
-        inUse: s.owner !== null || s.waitingOwner !== undefined || this.sessions.watchersOf(s.id).length > 0,
+        inUse: this.sessions.isHeld(s) || s.waitingOwner !== undefined || this.sessions.watchersOf(s.id).length > 0,
         reachable: s.agentSocket.readyState === WebSocket.OPEN,
         bootedAt: s.lastBoot?.at ?? 0,
       }))
@@ -3739,6 +4108,7 @@ export class RelayServer {
    *  is deliberate rather than incidental: it makes an input arriving inside the reconnect grace fail fast
    *  instead of being applied to a device with nobody watching the result. */
   private ownsSession(ws: WebSocket, session: Session | undefined): boolean {
+    if (session?.share) return session.browserSocket === ws
     return session?.owner !== null && session?.owner === this.ownerOf(ws)
   }
 
@@ -3841,7 +4211,8 @@ export class RelayServer {
    * case the issue is about: a device another tester is *holding* can no longer be powered off.
    */
   private mayShutDown(ws: WebSocket, session: Session | undefined): boolean {
-    if (session?.owner == null) return true
+    // `isHeld`, not `owner`: a shared session whose driver left has no owner and is still in use.
+    if (session?.owner == null) return !session || !this.sessions.isHeld(session)
     if (session.owner === this.ownerOf(ws)) return true
     // **A holder that never identified itself is not gated**, because it cannot pass a gate: every one of
     // its sockets was minted a separate identity, so its own teardown socket is a stranger to the socket
@@ -4057,6 +4428,15 @@ export class RelayServer {
     // The stored path, not the resolved one: it is what identifies the upload, and it does not move when the data
     // directory does.
     const thisBuild = { buildId: msg.buildId, filePath: build.file_path }
+    // While teammates are in the session, an install either keeps the app that is there or does not happen: every
+    // install that reaches the agent uninstalls first. The same build is answered from the record below; another one
+    // waits until the share is stopped.
+    if (session.share) {
+      const same = (session.pendingInstall && sameBuild(session.pendingInstall, thisBuild)) ||
+        (!session.pendingInstall && session.installed && sameBuild(session.installed, thisBuild))
+      if (!same) return fail(STOP_SHARING_FIRST)
+      msg.keepIfInstalled = true
+    }
     if (msg.keepIfInstalled) {
       // Joined rather than sent again. A second install would uninstall the first one's app mid-install on iOS.
       const pending = session.pendingInstall
@@ -4098,7 +4478,7 @@ export class RelayServer {
 
     // Whatever was on the device is uninstalled first, so the record goes now rather than when this one lands.
     this.forgetInstall(session, 'Replaced by another install on this device')
-    session.pendingInstall = { ...thisBuild, requestId, waiters: [] }
+    session.pendingInstall = { ...thisBuild, requestId, waiters: [], sentAt: this.now() }
     this.appLogLaunches.delete(sessionId)
     this.sendTo(session.agentSocket, {
       type: 'app:install',
