@@ -12,8 +12,8 @@ export function shareRefusalText(reason: ShareRefusal): string {
     case 'not-permitted': return 'Only the person who shared this session can do that. Sign in to the dashboard to join a shared session.'
     case 'bad-token': return 'This link no longer works. Ask for a new one.'
     case 'not-shareable': return 'This session cannot be shared: it is held by an AI agent or a flow run.'
-    case 'participants-full': return 'This session already has as many people as it allows. Try again later.'
-    case 'busy-switching': return 'The device is starting up or installing. Try again in a moment.'
+    case 'participants-full': return 'This session is full. Waiting for a place to open.'
+    case 'busy-switching': return 'The device is busy. Try again when the current operation finishes.'
   }
 }
 

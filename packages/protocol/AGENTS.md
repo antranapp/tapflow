@@ -483,7 +483,7 @@ A person's QA session can be shared: `share:open` mints a token, `share:join` ad
 `share:take` makes them the driver, and `share:leave` / `share:close` end it. `share:presence` is one message for both
 who is in and who drives; `share:cursor` / `share:peer-cursor` carry pointers between participants and never reach an
 agent. A relay that understands any of it says `'session-share'` in `AgentsListed.features`, and a dashboard offers
-Share only then — an older relay drops `share:*` without a reply.
+Share only then — an older relay drops `share:*` without a reply. Opening, joining, taking control, resetting the link and stopping sharing require a signed-in dashboard cookie.
 
 **Joining, taking control and leaving are messages of their own, never `session:start`, `device:boot` or
 `app:install`**, which is what keeps the app as it was: those are the messages that reset or reinstall. The relay

@@ -2607,7 +2607,7 @@ export interface WatchStop {
   sessionId: string
 }
 
-/** Share the session this socket holds: mint its link, or re-send the open one. Answered by `share:opened` or
+/** Share the session this socket holds: mint its link, or return the open link to its sharer. Answered by `share:opened` or
  *  `share:refused`. Only for a session held by a person (`clientKind` dashboard or absent). */
 export interface ShareOpen {
   type: 'share:open'
@@ -2615,7 +2615,7 @@ export interface ShareOpen {
 }
 
 /**
- * Join a shared session by link. Needs an authenticated connection (a cookie, or a remote PAT with `view`) and
+ * Join a shared session by link. Requires a signed-in dashboard cookie and
  * either the token, or to be the sharer or someone already let in (a reload). Answered by `share:joined` then
  * `share:presence`, or `share:refused`. Joins as a viewer: the device is never booted, installed or reset by it.
  */
@@ -2639,14 +2639,14 @@ export interface ShareTake {
   sessionId: string
 }
 
-/** Mint a new token and keep everyone in. The old link stops letting new people in. Sharer only. */
+/** Mint a new token and keep everyone in. The old link stops letting new people in. Requires the sharer’s dashboard cookie. */
 export interface ShareRotate {
   type: 'share:rotate'
   sessionId: string
 }
 
-/** Stop sharing. Everyone but the sharer leaves with `share:ended` (`share-closed`); the sharer drives. Sharer
- *  only. */
+/** Stop sharing. Everyone but the sharer leaves with `share:ended` (`share-closed`); the sharer drives.
+ *  Requires the sharer’s dashboard cookie. */
 export interface ShareClose {
   type: 'share:close'
   sessionId: string

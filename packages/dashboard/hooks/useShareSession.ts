@@ -55,6 +55,10 @@ export function useShareSession({ sessionId, send, now = () => performance.now()
       }
       return true
     }
+    if (msg.type === 'share:joined' && msg.sessionId === sessionId) {
+      setState((s) => ({ ...s, refusal: null }))
+      return false
+    }
     if (msg.type === 'share:presence') {
       if (msg.sessionId === sessionId) {
         presenceRef.current = msg

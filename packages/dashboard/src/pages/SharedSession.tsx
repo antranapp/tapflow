@@ -7,7 +7,7 @@ import { DeviceViewer } from '@/components/DeviceViewer'
 /**
  * **A teammate's QA session, opened from the link they shared.** The same viewer the QA page uses, in attach mode: it
  * joins the running device as it is — no boot, no reset, no install — and drives it only once this person takes
- * control. Signed in like every dashboard page; the relay also requires the link's token.
+ * control. First-time participants need the invitation token as well as a signed-in dashboard session.
  *
  * Deliberately not `useAgentSession`: that hook shuts the device down when the page closes, and closing this page
  * must only leave the session.

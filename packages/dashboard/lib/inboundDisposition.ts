@@ -161,7 +161,7 @@ export const INBOUND_DISPOSITION = {
   'capture:observe-error': { ignored: 'Answers `capture:observe`, which only an MCP client may send (L6a).' },
   'share:opened': { at: 'useShareSession' },
   'share:refused': { at: 'useShareSession, DeviceViewer' },
-  'share:joined': { at: 'DeviceViewer' },
+  'share:joined': { at: 'useShareSession, DeviceViewer' },
   'share:presence': { at: 'useShareSession, DeviceViewer' },
   'share:peer-cursor': { at: 'useShareSession' },
   'share:ended': { at: 'useShareSession, DeviceViewer' },

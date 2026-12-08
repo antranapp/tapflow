@@ -125,6 +125,51 @@ describe('a viewer joined by a share link', () => {
     expect(onShareOwnership.mock.calls).toEqual([['s1', true], ['s1', false]])
   })
 
+  it('retries a full room after reconnect and clears the refusal on admission', () => {
+    vi.useFakeTimers()
+    try {
+      const view = bobJoins()
+      send.mockClear()
+      connected = false
+      view.rerender(<DeviceViewer sessionId="s1" deviceId="" attach={{ token: 'tok' }} />)
+      connected = true
+      view.rerender(<DeviceViewer sessionId="s1" deviceId="" attach={{ token: 'tok' }} />)
+      expect(sent()).toEqual([{ type: 'share:join', sessionId: 's1' }])
+      const refused = { type: 'share:refused', sessionId: 's1', request: 'share:join', reason: 'participants-full', message: 'full' } as const
+      send.mockClear()
+      deliverAll(refused)
+      act(() => vi.advanceTimersByTime(5_000))
+      expect(sent()).toEqual([{ type: 'share:join', sessionId: 's1' }])
+      deliverAll(joinedBy(7), presence('b', 'a'))
+      expect(screen.getByRole('button', { name: /take control/i })).toBeTruthy()
+      deliverAll(refused)
+      view.unmount()
+      send.mockClear()
+      act(() => vi.advanceTimersByTime(5_000))
+      expect(sent()).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('retains a first-time joiner’s token across full-room retries and stops on a permanent refusal', () => {
+    vi.useFakeTimers()
+    try {
+      render(<DeviceViewer sessionId="s1" deviceId="" attach={{ token: 'tok' }} />)
+      send.mockClear()
+      const refused = { type: 'share:refused', sessionId: 's1', request: 'share:join', message: 'refused' } as const
+      deliverAll({ ...refused, reason: 'participants-full' })
+      act(() => vi.advanceTimersByTime(5_000))
+      expect(sent()).toEqual([{ type: 'share:join', sessionId: 's1', token: 'tok' }])
+      deliverAll({ ...refused, reason: 'bad-token' })
+      send.mockClear()
+      act(() => vi.advanceTimersByTime(5_000))
+      expect(sent()).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('says why a link did not work', () => {
     render(<DeviceViewer sessionId="s1" deviceId="" attach={{ token: 'old' }} />)
     deliverAll({ type: 'share:refused', sessionId: 's1', request: 'share:join', reason: 'bad-token', message: 'no' })

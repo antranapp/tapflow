@@ -90,7 +90,7 @@ While the session is shared, **Restart the device** and **Capture flow** are not
 
 After you share, the button reads **Sharing** with the number of people in the session. Click it to see the same link and the people in the session, and to manage the share:
 
-- **Reset link** replaces the old link. People already in the session stay connected. To remove them, stop sharing.
+- After **Reset link**, send the new link to anyone joining for the first time. People who already joined stay connected or can return until you stop sharing.
 - **Stop sharing** ends the session for everyone else. You keep the device and drive it.
 
 Only the person who shared the session sees these buttons.

@@ -243,11 +243,11 @@ iOS build format: `.app.zip` **or** `.tar.gz`/`.tgz` (EAS `eas build` simulator 
   - **The relay restores the shared stream on an agent restart** (`rebootShared`, app-only, a minted id).
     This works even when the driver changes during the rebind. A take-over is refused (`busy-switching`) while a boot or install is in flight.
   - **Cursor movement is rate-limited per socket (30/s on the injected clock) and skipped under backpressure. A
-    departure delivers the final position followed by the hide to connected teammates. Cursor frames never reach the
+    departure sends one hide for a visible cursor. The last skipped position can precede it when the peer has room. Cursor frames never reach the
     agent, a capture or a log.**
-  - `share:open` is for a person holding the session, never an AI client, and it returns the open share rather than a
-    new token; the sharer also gets the link from inside the share, driving or not, so a sharer who came back by link
-    can still reset or stop it. `share:join` needs `mayWatch` and the token (an anonymous loopback socket is refused).
+  - Opening, joining, taking control, resetting the link and stopping sharing require a signed-in dashboard cookie. A holder can open sharing once the
+    device is ready and destructive operations have finished. Only the sharer can retrieve the open link, including
+    from a participating tab that is watching. A new participant needs the current invitation token.
     **A person who was in may come back without it until the share ends** — so Reset link keeps out newcomers only,
     and Stop sharing is what removes someone.
     `sessionShare.test.ts` holds the rules and `sessionShare.relay.test.ts` the wiring — what the agent actually

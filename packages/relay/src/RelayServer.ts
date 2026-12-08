@@ -459,10 +459,11 @@ export class RelayServer {
    * the relay's Mac reaches loopback without a credential, and watching shows a device's screen.
    */
   private mayWatch = new WeakMap<WebSocket, boolean>()
+  private readonly dashboardCookies = new WeakSet<WebSocket>()
   /** Per-socket token buckets for `share:cursor` (`CURSOR_RATE_PER_S`). The final position is retained when a move is skipped. */
   private cursorBuckets = new Map<WebSocket, { tokens: number; at: number }>()
-  // A late joiner or a congested peer may have missed even a movement the relay sent.
-  private readonly cursorTail = new WeakMap<ParticipantRecord, SharePeerCursor>()
+  // An admitted movement starts a visible cursor. Only that stroke can have a final skipped position.
+  private readonly cursorTail = new WeakMap<ParticipantRecord, { position: SharePeerCursor; sentTo?: WeakSet<WebSocket> }>()
 
   private readonly now: () => number
   /** Unlike `idrRequesters` these hold a timer, which is why the value is not a bare closure — see
@@ -1464,6 +1465,7 @@ export class RelayServer {
       // A loopback cookie is not re-judged later — `principals` below records remote sockets only — so a
       // watch on loopback lasts until the socket closes even if that user is removed. The same is true of
       // everything else such a socket does; watching adds nothing to it.
+      if (cookie) this.dashboardCookies.add(ws)
       this.mayWatch.set(ws, cookie !== null || (!isLocal && pat !== null && pat.scopes.includes(VIEW_SCOPE)))
       if (runner) {
         this.principals.set(ws, { via: 'runner', runnerId: runner.runnerId, tokenId: runner.tokenId })
@@ -2043,6 +2045,7 @@ export class RelayServer {
         if (session.browserSocket?.readyState === WebSocket.OPEN) {
           session.browserSocket.send(JSON.stringify(raw))
         }
+        if (session.agentSocket === ws) this.trackDestructive(session, 'device:shutdown', msg.requestId, 'answered')
         this.answerShutdownRequester(session, msg.requestId, raw)
         break
       }
@@ -2061,6 +2064,7 @@ export class RelayServer {
         if (session.browserSocket?.readyState === WebSocket.OPEN) {
           session.browserSocket.send(JSON.stringify(raw))
         }
+        if (session.agentSocket === ws) this.trackDestructive(session, 'device:shutdown', msg.requestId, 'answered')
         this.answerShutdownRequester(session, msg.requestId, raw)
         break
       }
@@ -2153,6 +2157,9 @@ export class RelayServer {
       case 'input:error':
       case 'keyboard:toggled': {
         const session = this.sessions.get(msg.sessionId)
+        if (session?.agentSocket === ws && (msg.type === 'app:clear-state-done' || msg.type === 'app:clear-state-error')) {
+          this.trackDestructive(session, 'app:clear-state', msg.requestId, 'answered')
+        }
         if (session && (msg.type === 'input:done' || msg.type === 'input:error' || msg.type === 'input:type-done' || msg.type === 'input:type-error')) {
           this.captures.recordAck(session.id, captureHolder(session), msg.requestId, msg.type.endsWith('-done') || msg.type === 'input:done')
         }
@@ -2294,6 +2301,8 @@ export class RelayServer {
           })
           break
         }
+        msg.payload.deviceId = target.session.deviceId
+        this.trackDestructive(target.session, 'device:shutdown', msg.requestId, 'sent')
         this.rememberShutdownRequester(ws, target.session.id, msg.requestId)
         // Here and not at the top: a refused shutdown ends nobody's wait (#1087).
         this.sessions.noteShutdown(target.session.id, { user: this.userOf(ws), label: this.holderLabel(ws), name: this.personName(ws) })
@@ -2351,6 +2360,7 @@ export class RelayServer {
         if (target.ok && target.session.share) {
           this.sendTo(ws, { type: 'app:clear-state-error', sessionId: msg.sessionId, requestId: msg.requestId, message: STOP_SHARING_FIRST })
         } else if (target.ok) {
+          this.trackDestructive(target.session, 'app:clear-state', msg.requestId, 'sent')
           this.appLogLaunches.delete(target.session.id)
           target.session.agentSocket.send(JSON.stringify(msg))
           this.captures.recordInput(target.session.id, captureHolder(target.session), msg)
@@ -2726,6 +2736,7 @@ export class RelayServer {
       this.gateEvent({ kind: 'boot-error', sessionId: msg.sessionId, requestId: msg.requestId })
       return
     }
+    msg.payload.deviceId = boot.session.deviceId
     // Sharing may have started while the host gate held this boot.
     if (boot.session.share) {
       if (!hasCapability(boot.session.agentCapabilities, 'attach-running')) {
@@ -2733,7 +2744,7 @@ export class RelayServer {
         this.gateEvent({ kind: 'boot-error', sessionId: msg.sessionId, requestId: msg.requestId })
         return
       }
-      Object.assign(msg.payload, { attachRunning: true, deviceId: boot.session.deviceId })
+      Object.assign(msg.payload, { attachRunning: true })
       delete msg.payload.serviceTier
       msg.payload.resetMode = 'app-only'
       delete msg.payload.runReset
@@ -3036,6 +3047,10 @@ export class RelayServer {
     // After the state is final: the browser answers this with `device:boot` on the same session id.
     for (const sessionId of rebound.values()) {
       const s = this.sessions.get(sessionId)
+      if (s?.deferredIdleShutdown) {
+        s.deferredIdleShutdown = undefined
+        this.idleShutdown(sessionId)
+      }
       // An agent that came back forgot what was armed on its device; the holder that armed it is still here.
       if (s && this.mcpArmed(s) && hasCapability(s.agentCapabilities, 'capture-observe')) {
         this.sendTo(ws, { type: 'capture:observe', sessionId, requestId: randomUUID(), payload: { on: true } })
@@ -3527,6 +3542,21 @@ export class RelayServer {
     return base === null ? {} : { shareUrl: `${base}/app-center/session/${encodeURIComponent(sessionId)}?t=${encodeURIComponent(token)}` }
   }
 
+  /** A dropped requester or a timeout does not cancel work already running on the device. */
+  private trackDestructive(session: Session, type: 'device:shutdown' | 'app:clear-state', requestId: string | undefined, event: 'sent' | 'answered'): void {
+    const key = type + ':' + (requestId ?? '')
+    if (event === 'sent') {
+      const pending = session.pendingDestructive ??= new Map()
+      pending.set(key, (pending.get(key) ?? 0) + 1)
+    } else {
+      const pending = session.pendingDestructive
+      const count = pending?.get(key)
+      if (!pending || !count) return
+      if (count === 1) pending.delete(key)
+      else pending.set(key, count - 1)
+    }
+  }
+
   private refuseShare(ws: WebSocket, sessionId: string, request: ShareRefused['request'], reason: ShareRefusal, message: string): void {
     this.sendTo(ws, { type: 'share:refused', sessionId, request, reason, message })
   }
@@ -3543,13 +3573,16 @@ export class RelayServer {
   }
 
   private handleShareOpen(ws: WebSocket, msg: Inbound<'share:open'>): void {
+    if (!this.dashboardCookies.has(ws)) return this.refuseShare(ws, msg.sessionId, 'share:open', 'not-permitted', 'Sign in to share this session.')
     const session = this.sessions.get(msg.sessionId)
     if (!session) return this.refuseShare(ws, msg.sessionId, 'share:open', 'session-not-found', 'Session not found')
     // **The sharer asking from inside the share gets the link it already has**, driving or not: a sharer who left and
     // came back through the link is a viewer there, and still the one who may reset or stop the share. Changes nothing.
-    if (!this.mayWatch.get(ws)) return this.refuseShare(ws, session.id, 'share:open', 'not-permitted', 'Sign in to share this session.')
     const me = this.sessions.participant(session.id, ws)
-    if (session.share && me && session.share.sharerUser === me.user) {
+    if (session.share) {
+      if (!me || me.user !== session.share.sharerUser) {
+        return this.refuseShare(ws, session.id, 'share:open', 'not-permitted', 'Only the person who shared this session can get its link.')
+      }
       this.sendTo(ws, { type: 'share:opened', sessionId: session.id, token: session.share.token, ...this.shareUrlField(session.id, session.share.token) })
       return
     }
@@ -3560,8 +3593,8 @@ export class RelayServer {
     if (isAiClientKind(session.holderKind)) {
       return this.refuseShare(ws, msg.sessionId, 'share:open', 'not-shareable', 'A session an AI client holds is watched, not shared.')
     }
-    if (!session.share && (!session.readySent || session.pendingInstall || [...this.pendingBoots.values()].some((p) => p.sessionId === session.id))) {
-      return this.refuseShare(ws, session.id, 'share:open', 'busy-switching', 'Wait for the device to finish starting or installing.')
+    if (!session.readySent || session.pendingInstall || session.pendingDestructive?.size || [...this.pendingBoots.values()].some((p) => p.sessionId === session.id)) {
+      return this.refuseShare(ws, session.id, 'share:open', 'busy-switching', 'Wait for the current device operation to finish before sharing.')
     }
     const share = this.sessions.openShare(session.id, session.browserSocket, this.participantIdentity(ws))
     if (!share) return this.refuseShare(ws, msg.sessionId, 'share:open', 'not-permitted', 'Only the person using the device can share it.')
@@ -3575,8 +3608,7 @@ export class RelayServer {
    */
   private handleShareJoin(ws: WebSocket, msg: Inbound<'share:join'>): void {
     const refuse = (reason: ShareRefusal, message: string) => this.refuseShare(ws, msg.sessionId, 'share:join', reason, message)
-    // Authentication decides, as for a watch: a cookie or a remote PAT with `view`, never an anonymous loopback socket.
-    if (!this.mayWatch.get(ws)) return refuse('not-permitted', 'Sign in to join a shared session.')
+    if (!this.dashboardCookies.has(ws)) return refuse('not-permitted', 'Sign in to join a shared session.')
     const session = this.sessions.get(msg.sessionId)
     if (!session?.share) return refuse('session-not-found', 'This session is not shared any more.')
     const joined = this.sessions.joinShare(session.id, ws, this.participantIdentity(ws), msg.token)
@@ -3630,6 +3662,7 @@ export class RelayServer {
    * and a mount that did not ask for it would drop it — leaving the one that did waiting for good.
    */
   private handleShareTake(ws: WebSocket, msg: Inbound<'share:take'>): void {
+    if (!this.dashboardCookies.has(ws)) return this.refuseShare(ws, msg.sessionId, 'share:take', 'not-permitted', 'Sign in to take control.')
     const session = this.sessions.get(msg.sessionId)
     if (!session?.share || !this.sessions.participant(session.id, ws)) {
       return this.refuseShare(ws, msg.sessionId, 'share:take', 'session-not-found', 'You are not in this shared session.')
@@ -3675,6 +3708,7 @@ export class RelayServer {
   }
 
   private handleShareRotate(ws: WebSocket, msg: Inbound<'share:rotate'>): void {
+    if (!this.dashboardCookies.has(ws)) return this.refuseShare(ws, msg.sessionId, 'share:rotate', 'not-permitted', 'Sign in to reset the share link.')
     const session = this.sessions.get(msg.sessionId)
     if (!session?.share) return this.refuseShare(ws, msg.sessionId, 'share:rotate', 'session-not-found', 'This session is not shared.')
     if (session.share.sharerUser !== this.userOf(ws)) {
@@ -3691,6 +3725,7 @@ export class RelayServer {
   }
 
   private handleShareClose(ws: WebSocket, msg: Inbound<'share:close'>): void {
+    if (!this.dashboardCookies.has(ws)) return this.refuseShare(ws, msg.sessionId, 'share:close', 'not-permitted', 'Sign in to stop sharing.')
     const session = this.sessions.get(msg.sessionId)
     if (!session?.share) return this.refuseShare(ws, msg.sessionId, 'share:close', 'session-not-found', 'This session is not shared.')
     if (session.share.sharerUser !== this.userOf(ws)) {
@@ -3728,7 +3763,7 @@ export class RelayServer {
       this.cursorTail.delete(me)
       for (const peer of this.sessions.participantsOf(msg.sessionId)) {
         if (peer === ws) continue
-        this.sendTo(peer, tail)
+        if (!tail.sentTo?.has(peer) && peer.bufferedAmount <= CURSOR_BACKPRESSURE_BYTES) this.sendTo(peer, tail.position)
         this.sendTo(peer, out)
       }
       return
@@ -3738,11 +3773,17 @@ export class RelayServer {
     bucket.tokens = Math.min(CURSOR_RATE_PER_S, bucket.tokens + ((now - bucket.at) / 1000) * CURSOR_RATE_PER_S)
     bucket.at = now
     this.cursorBuckets.set(ws, bucket)
-    this.cursorTail.set(me, out)
-    if (bucket.tokens < 1) return
+    if (bucket.tokens < 1) {
+      if (this.cursorTail.has(me)) this.cursorTail.set(me, { position: out })
+      return
+    }
     bucket.tokens -= 1
+    const sentTo = new WeakSet<WebSocket>()
+    this.cursorTail.set(me, { position: out, sentTo })
     for (const peer of this.sessions.participantsOf(msg.sessionId)) {
-      if (peer !== ws && peer.bufferedAmount <= CURSOR_BACKPRESSURE_BYTES) this.sendTo(peer, out)
+      if (peer === ws || peer.bufferedAmount > CURSOR_BACKPRESSURE_BYTES) continue
+      this.sendTo(peer, out)
+      sentTo.add(peer)
     }
   }
 
@@ -3938,10 +3979,14 @@ export class RelayServer {
   /** Shut the device down because nobody is watching it any more. The idle timer's payload, hoisted out
    *  of the close handler so the release loop there reads as one line per session. */
   private idleShutdown(sessionId: string): void {
-    // The person did not come back in time: before the early return, since a capture outlives an agent that is away.
-    this.captures.seal(sessionId)
     const session = this.sessions.get(sessionId)
-    if (session?.agentSocket.readyState !== WebSocket.OPEN) return
+    if (!session || this.sessions.isHeld(session)) return
+    this.captures.seal(sessionId)
+    if (session.agentSocket.readyState !== WebSocket.OPEN) {
+      session.deferredIdleShutdown = true
+      return
+    }
+    this.trackDestructive(session, 'device:shutdown', undefined, 'sent')
     this.sessions.noteShutdownSent(session.id)
     this.sendTo(session.agentSocket, {
       type: 'device:shutdown',
@@ -4041,6 +4086,7 @@ export class RelayServer {
     this.sessions.updateDeviceStatus(session.id, 'shutdown')
     this.sessions.setReadySent(session.id, false)
     logger.info(`boot gate: shutting down idle automation device ${session.deviceName} on ${hostKeyOf(session)} to make room`)
+    this.trackDestructive(session, 'device:shutdown', undefined, 'sent')
     this.sessions.noteShutdownSent(session.id)
     this.sendTo(session.agentSocket, { type: 'device:shutdown', sessionId: session.id, payload: { deviceId: session.deviceId } })
   }

@@ -60,7 +60,9 @@ describe('sharing a session', () => {
 
   it('lets someone already in come back without the token, but not after a rotate for a newcomer', () => {
     const { sm, sid } = setup()
-    expect(sm.joinShare(sid, sock(), bob, 'tok-1').ok).toBe(true)
+    const firstTab = sock()
+    expect(sm.joinShare(sid, firstTab, bob, 'tok-1').ok).toBe(true)
+    expect(sm.leaveShare(sid, firstTab, () => {})).toBe(true)
     expect(sm.rotateShare(sid)).toBe('tok-2')
     expect(sm.joinShare(sid, sock(), bob, undefined).ok).toBe(true)
     expect(sm.joinShare(sid, sock(), bob, 'tok-1')).toEqual({ ok: false, failure: 'bad-token' })

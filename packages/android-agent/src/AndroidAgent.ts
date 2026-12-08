@@ -2571,7 +2571,8 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       //
       // The report that follows is the first of the three unsolicited producers the protocol names.
       // Without it a viewer opening a session has no idea whether this device is on the network.
-      void this.resetNetworkForSession(sessionId, state, seq)
+      if (attachRunning) void this.reportNetworkState(sessionId, 'device-ready')
+      else void this.resetNetworkForSession(sessionId, state, seq)
       // At boot for the same reason, and after `device:ready` because it is never the boot's job:
       // a device that cannot be reconciled is logged and tried again next boot.
       void this.reconcileLeanForSession(sessionId, state, seq, launched)
@@ -2885,11 +2886,10 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       const probe = await this.settledProbe(avdId.replace(/^avd:/, ''))
       // **A boot may have started during the probe** — a tester pressing Back mid-boot and re-picking the
       // device inside the window. Its emulator is not ours to report on, and a late done would tell the
-      // relay the device is down in the middle of that boot. The asker still gets an answer; nothing else.
+      // relay the device is down in the middle of that boot. Even an id-less shutdown needs a terminal
+      // reply so the relay can allow sharing again.
       if (state.bootSeq !== seq || this.deviceStates.get(sessionId) !== state) {
-        if (requestId) {
-          this.sendMsg({ type: 'device:shutdown-error', sessionId, requestId, message: 'A boot started before the shutdown could be confirmed, so it was not completed.' })
-        }
+        this.sendMsg({ type: 'device:shutdown-error', sessionId, requestId, message: 'A boot started before the shutdown could be confirmed, so it was not completed.' })
         return
       }
       if (probe !== 'gone') {

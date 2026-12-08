@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'fs'
 import net from 'net'
 import os from 'os'
@@ -6,7 +6,7 @@ import path from 'path'
 import { WebSocket } from 'ws'
 import { RelayServer } from '../RelayServer'
 import { initDb, closeDb, getDb } from '../db'
-import { signJwt } from '../middleware/auth'
+import { hashPat, signJwt } from '../middleware/auth'
 import { barrier, waitForOpen, waitForType, waitForTypeOrNull } from '@tapflowio/test-utils'
 import type {
   AgentRegistered, AgentsListed, AppClearStateError, AppInstallDone, AppInstallError, DeviceShutdownError, GenericError,
@@ -46,6 +46,16 @@ describe('a shared session, through the relay', () => {
 
   async function browser(userId: number, tab: string): Promise<WebSocket> {
     const ws = new WebSocket(`ws://127.0.0.1:${tunnelPort}/?client=${tab}-${seq}`, { headers: { cookie: cookieFor(userId) } })
+    open.push(ws)
+    await waitForOpen(ws)
+    return ws
+  }
+
+  async function viewPatSocket(): Promise<WebSocket> {
+    const raw = 'tflw_pat_' + seq.toString(16).padStart(32, '0')
+    getDb().prepare('INSERT INTO personal_access_tokens (user_id, name, token_hash, scope) VALUES (?, ?, ?, ?)')
+      .run(1, 'view-session', hashPat(raw), 'view')
+    const ws = new WebSocket(`ws://127.0.0.1:${tunnelPort}/?client=alice-${seq}`, { headers: { authorization: `Bearer ${raw}` } })
     open.push(ws)
     await waitForOpen(ws)
     return ws
@@ -160,6 +170,94 @@ describe('a shared session, through the relay', () => {
     expect(token.length).toBeGreaterThanOrEqual(16)
     carol.send(JSON.stringify({ type: 'share:open', sessionId }))
     expect((await waitForType<ShareRefused>(carol, 'share:refused')).reason).toBe('not-permitted')
+  })
+
+  it('addresses lifecycle commands to the device registered for the session', async () => {
+    const alice = await browser(1, 'alice')
+    alice.send(JSON.stringify({ type: 'session:start', sessionId }))
+    await waitForType(alice, 'session:joined')
+    for (const type of ['device:boot', 'device:shutdown']) {
+      alice.send(JSON.stringify({ type, sessionId, requestId: type, payload: { deviceId: 'old-device-label' } }))
+      expect.soft((await waitForType<Sent>(agent, type)).payload?.deviceId).toBe('dev-1')
+    }
+  })
+
+  it.each(['app:clear-state', 'device:shutdown'] as const)('waits for outstanding %s replies before opening sharing', async (type) => {
+    const { alice } = await aliceShares()
+    alice.send(JSON.stringify({ type: 'share:close', sessionId }))
+    await waitForType(alice, 'share:ended')
+    for (const requestId of ['first', 'second']) {
+      alice.send(JSON.stringify({ type, sessionId, requestId, payload: type === 'app:clear-state' ? { bundleId: 'com.example.share' } : { deviceId: 'dev-1' } }))
+      await waitForType(agent, type)
+    }
+    for (const requestId of ['first', 'second']) {
+      alice.send(JSON.stringify({ type: 'share:open', sessionId }))
+      await barrier(alice)
+      expect(await waitForTypeOrNull<ShareRefused>(alice, 'share:refused', 0)).toMatchObject({ reason: 'busy-switching' })
+      agent.send(JSON.stringify({ type: type + '-error', sessionId, requestId, message: 'cancelled' }))
+      await waitForType(alice, type + '-error')
+    }
+    alice.send(JSON.stringify({ type: 'share:open', sessionId }))
+    expect((await waitForType<ShareOpened>(alice, 'share:opened')).token).toBeTruthy()
+  })
+
+  it.each([false, true])('checks vacancy at rebind after idle expiry during agent absence (reoccupied=%s)', async (reoccupied) => {
+    const { alice } = await aliceShares()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      alice.send(JSON.stringify({ type: 'share:leave', sessionId }))
+      await barrier(alice)
+      vi.advanceTimersByTime(IDLE - 1)
+      const oldControl = server['sessions'].get(sessionId)!.agentSocket
+      const closed = new Promise<void>(resolve => oldControl.once('close', () => resolve()))
+      agent.terminate()
+      await closed
+      vi.advanceTimersByTime(1)
+      if (reoccupied) {
+        alice.send(JSON.stringify({ type: 'session:start', sessionId }))
+        await waitForType(alice, 'session:joined')
+      }
+      agent = await registerAgent()
+      const sent = await settled(alice)
+      expect(sent.filter(m => m.type === 'device:shutdown').map(m => m.payload?.deviceId)).toEqual(reoccupied ? [] : ['dev-1'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('requires a dashboard cookie for sharing even on an authenticated view connection', async () => {
+    const { alice, token } = await aliceShares()
+    const viewer = await viewPatSocket()
+    viewer.send(JSON.stringify({ type: 'agents:list' }))
+    await waitForType(viewer, 'agents:listed')
+    for (const request of ['share:join', 'share:take']) {
+      viewer.send(JSON.stringify({ type: request, sessionId, token }))
+      await barrier(viewer)
+      expect.soft(await waitForTypeOrNull<ShareRefused>(viewer, 'share:refused', 0)).toMatchObject({ request, reason: 'not-permitted' })
+    }
+    alice.send(JSON.stringify({ type: 'share:close', sessionId }))
+    await waitForType(alice, 'share:ended')
+    alice.send(JSON.stringify({ type: 'session:leave', sessionId }))
+    await barrier(alice)
+    viewer.send(JSON.stringify({ type: 'session:start', sessionId }))
+    await waitForType(viewer, 'session:joined')
+    viewer.send(JSON.stringify({ type: 'share:open', sessionId }))
+    expect(await waitForType<ShareRefused>(viewer, 'share:refused')).toMatchObject({ request: 'share:open', reason: 'not-permitted' })
+  })
+
+  it.each(['share:rotate', 'share:close'] as const)('requires the sharer’s dashboard cookie for %s', async (request) => {
+    const { alice, token } = await aliceShares()
+    const pat = await viewPatSocket()
+    pat.send(JSON.stringify({ type: request, sessionId }))
+    await barrier(pat)
+    expect(await waitForTypeOrNull<ShareRefused>(pat, 'share:refused', 0)).toMatchObject({ request, reason: 'not-permitted' })
+    const teammate = await bobJoins(token)
+    alice.send(JSON.stringify({ type: request, sessionId }))
+    if (request === 'share:rotate') {
+      expect((await waitForType<ShareOpened>(alice, 'share:opened')).token).not.toBe(token)
+    } else {
+      expect(await waitForType<ShareEnded>(teammate, 'share:ended')).toMatchObject({ reason: 'share-closed' })
+    }
   })
 
   it('requires a signed-in holder before opening a share', async () => {
@@ -278,6 +376,12 @@ describe('a shared session, through the relay', () => {
     expect(sent.filter((t) => t !== 'stream:request-idr' && t !== 'agents:listed')).toEqual([])
   })
 
+  it('refuses the current participant starting its own shared session', async () => {
+    const { alice } = await aliceShares()
+    alice.send(JSON.stringify({ type: 'session:start', sessionId }))
+    expect(await waitForType<GenericError>(alice, 'error')).toMatchObject({ reason: 'session-busy' })
+  })
+
   it('refuses a viewer\'s input at the door', async () => {
     const { token } = await aliceShares()
     const bob = await bobJoins(token)
@@ -342,9 +446,11 @@ describe('a shared session, through the relay', () => {
     await waitForType<ShareJoined>(back, 'share:joined')
     back.send(JSON.stringify({ type: 'share:open', sessionId }))
     expect((await waitForType<ShareOpened>(back, 'share:opened')).token).toBe(token)
-    // Whoever drives may read the link it joined with, never mint another; resetting and stopping stay the sharer's.
+    back.send(JSON.stringify({ type: 'share:rotate', sessionId }))
+    await waitForType(back, 'share:opened')
     bob.send(JSON.stringify({ type: 'share:open', sessionId }))
-    expect((await waitForType<ShareOpened>(bob, 'share:opened')).token).toBe(token)
+    await barrier(bob)
+    expect(await waitForTypeOrNull<ShareRefused>(bob, 'share:refused', 0)).toMatchObject({ reason: 'not-permitted' })
     bob.send(JSON.stringify({ type: 'share:close', sessionId }))
     expect((await waitForType<ShareRefused>(bob, 'share:refused')).reason).toBe('not-permitted')
   })
@@ -405,18 +511,56 @@ describe('a shared session, through the relay', () => {
     expect(got.slice(-2)).toMatchObject([{ x: 1, y: 0.5 }, { hidden: true }])
   })
 
-  it('delivers the last position before the hide even to a peer whose stream is backed up', async () => {
+  it('sends only the hide to a peer whose stream is backed up', async () => {
     const { alice, token } = await aliceShares()
     const bob = await bobJoins(token)
     const holder = server['sessions'].get(sessionId)!.browserSocket!
     Object.defineProperty(holder, 'bufferedAmount', { value: 1 << 30 })
     const move = { type: 'share:cursor', sessionId, x: 0.7, y: 0.6 }
-    bob.send(JSON.stringify(move))
+    for (let i = 0; i <= 30; i++) bob.send(JSON.stringify(move))
     await settled(bob, alice)
     expect(await waitForTypeOrNull(alice, 'share:peer-cursor', 0)).toBeNull()
     bob.send(JSON.stringify({ ...move, hidden: true }))
-    expect(await waitForType<SharePeerCursor>(alice, 'share:peer-cursor')).toMatchObject({ x: 0.7, y: 0.6 })
     expect(await waitForType<SharePeerCursor>(alice, 'share:peer-cursor')).toMatchObject({ hidden: true })
+  })
+
+  it('sends each admitted movement once across repeated pointer departures', async () => {
+    const { alice, token } = await aliceShares()
+    const bob = await bobJoins(token)
+    const frames: SharePeerCursor[] = []
+    alice.on('message', data => {
+      const msg = JSON.parse(data.toString()) as SharePeerCursor
+      if (msg.type === 'share:peer-cursor') frames.push(msg)
+    })
+    for (let i = 0; i < 40; i++) {
+      const move = { type: 'share:cursor', sessionId, x: i / 40, y: 0.5 }
+      bob.send(JSON.stringify(move))
+      bob.send(JSON.stringify({ ...move, hidden: true }))
+    }
+    await settled(bob, alice)
+    expect(frames.filter(f => !f.hidden)).toHaveLength(30)
+    expect(frames.filter(f => f.hidden)).toHaveLength(30)
+  })
+
+  it('delivers the final position once to a peer whose buffer drains before the hide', async () => {
+    const { alice, token } = await aliceShares()
+    const bob = await bobJoins(token)
+    const receiver = server['sessions'].get(sessionId)!.browserSocket!
+    let buffered = 1 << 30
+    Object.defineProperty(receiver, 'bufferedAmount', { get: () => buffered })
+    const frames: SharePeerCursor[] = []
+    alice.on('message', data => {
+      const msg = JSON.parse(data.toString()) as SharePeerCursor
+      if (msg.type === 'share:peer-cursor') frames.push(msg)
+    })
+    const move = { type: 'share:cursor', sessionId, x: 0.7, y: 0.6 }
+    bob.send(JSON.stringify(move))
+    await settled(bob, alice)
+    expect(frames).toEqual([])
+    buffered = 0
+    bob.send(JSON.stringify({ ...move, hidden: true }))
+    await settled(bob, alice)
+    expect(frames.map(f => f.hidden ? 'hide' : f.x)).toEqual([0.7, 'hide'])
   })
 
   it('identifies a second sharer tab by its account permission', async () => {

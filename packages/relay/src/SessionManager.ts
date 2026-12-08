@@ -72,6 +72,8 @@ export interface Session {
   postures?: PosturesPayload
   deviceInfo?: DeviceDetails
   idleTimer: ReturnType<typeof setTimeout> | null
+  deferredIdleShutdown?: true
+  pendingDestructive?: Map<string, number>
   /** Whether the last holder to let go was an AI client holding the device for itself. Read with `idleTimer`: a device whose idle countdown is
    *  running for a person is theirs to come back to, and a lease must not take it and wipe it. `lastBoot` cannot
    *  say so — it names whoever cold-booted the device, and a person picks up automation's devices warm. */
@@ -542,12 +544,11 @@ export class SessionManager {
       return { ok: false, failure: 'held-by-another' }
     }
     // A shared session is joined by `share:join`, never by `session:start` — not even by its own driver's client: that
-    // path clears the wait, evicts, and hands the joiner a boot and an install. The relay turns a participant's own
-    // `session:start` into a re-attach before it gets here, so anyone reaching this is someone else, an AI client
-    // included, and the people in the session keep it.
+    // path clears the wait and hands the joiner a boot and an install. The relay also refuses this start as session-busy.
     if ((this.participants.get(sessionId)?.size ?? 0) > 0) return { ok: false, failure: 'held-by-another' }
     // Decided by the join that stops a countdown. A later re-join by the same client (MCP's `connect_device` again)
     // finds no timer and must not forget it; a person taking the device over makes it theirs to leave.
+    session.deferredIdleShutdown = undefined
     if (session.idleTimer !== null) session.idleResumeOnLeave = isAiClientKind(holder.kind)
     else if (!isAiClientKind(holder.kind)) session.idleResumeOnLeave = false
     if (session.idleTimer) { clearTimeout(session.idleTimer); session.idleTimer = null }

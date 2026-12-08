@@ -345,6 +345,7 @@ export function DeviceViewer({ sessionId, deviceId: deviceIdProp, formFactor, pl
     if (msg.type === 'share:refused' && msg.request === 'share:join') evictedRef.current = true;
     if (handleShare(msg)) return;
     if (msg.type === 'share:joined') {
+      evictedRef.current = false;
       // **Joined as it is: no boot, no install.** The device is running and the app is on it, which is the whole promise
       // of a shared link. A later install (a reconnect's) asks the relay to keep what is there.
       appLogWatchRef.current = msg.capabilities.includes('app-log-watch');
@@ -798,6 +799,16 @@ export function DeviceViewer({ sessionId, deviceId: deviceIdProp, formFactor, pl
     }
   }, [connected, send, sessionId, isAttach, attachToken, roleNow]);
 
+  const joinRefusal = share.state.refusal?.request === 'share:join' ? share.state.refusal : null;
+  useEffect(() => {
+    if (!connected || joinRefusal?.reason !== 'participants-full') return;
+    // The relay may still count this tab's previous socket until its heartbeat expires.
+    const timer = setTimeout(() => {
+      send({ type: 'share:join', sessionId, ...(attachToken && !roleNow().shared ? { token: attachToken } : {}) });
+    }, 2_000);
+    return () => clearTimeout(timer);
+  }, [connected, joinRefusal, send, sessionId, attachToken, roleNow]);
+
   // Leaving the page leaves the share. A layout effect for `useAgentSession`'s reason: it must run before `useRelay`
   // closes the socket. The QA page skips its separate shutdown for this shared session.
   useLayoutEffect(() => () => {
@@ -990,7 +1001,6 @@ export function DeviceViewer({ sessionId, deviceId: deviceIdProp, formFactor, pl
   });
 
   const shareEnded = !kept ? share.state.ended : null;
-  const joinRefusal = share.state.refusal?.request === 'share:join' ? share.state.refusal : null;
   if (shareEnded || joinRefusal) {
     return (
       <div role="status" className="max-w-sm rounded-lg border bg-background p-6 text-center text-sm">
