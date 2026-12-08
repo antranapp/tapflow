@@ -134,6 +134,12 @@ export const INBOUND_DISPOSITION = {
   'watch:holder-left': { ignored: 'Sent only to a watching socket; this client never watches.' },
   'watch:ended': { ignored: 'Sent only to a watching socket; this client never watches.' },
   'watch:action': { ignored: 'Sent only to a watching socket; this client never watches.' },
+  'share:opened': { ignored: 'Answers `share:open`, which this client never sends.' },
+  'share:refused': { ignored: 'Answers a `share:*` request, which this client never sends.' },
+  'share:joined': { ignored: 'Answers `share:join`, which this client never sends.' },
+  'share:presence': { ignored: 'Sent only to a shared session\'s participants; this client never shares.' },
+  'share:peer-cursor': { ignored: 'Sent only to a shared session\'s participants; this client never shares.' },
+  'share:ended': { ignored: 'Sent only to a shared session\'s participants; this client never shares.' },
   'capture:observe-done': { settles: 'observe' },
   'capture:observe-error': { settles: 'observe' },
   'capture:observation': {

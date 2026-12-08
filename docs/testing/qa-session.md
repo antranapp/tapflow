@@ -75,6 +75,28 @@ When you return through the URL, the dashboard tells you what it found:
 
 If the device was shut down outside tapflow, for example by quitting Simulator.app, tapflow starts it again when you return and reinstalls the build. If it was already started again outside tapflow, tapflow cannot tell, and the build is not reinstalled. Returning also does not reinstall an app you deleted on the device yourself. In both of these cases, restart the device from the toolbar to install the build fresh. A restart clears your [Flow Capture](/testing/flow-capture) steps, so export a flow first.
 
+## Share a session {#share-a-session}
+
+You can share the session you are in with teammates, so they can see the same device and use it with you. A teammate who opens your link joins the device as it is: the device is not restarted, the app is not reinstalled, and app state such as a login stays.
+
+1. Click **Share** above the device. The **Share this session** dialog shows the link.
+2. Click **Copy link** and send the link to your teammates. Only people signed in to this dashboard can open it.
+
+If the dialog says the link works only for teammates on this network, the relay has no public address, and teammates outside your network cannot open the link. Your operator can set one up. See [External access](/operate/external-access).
+
+One person drives the device at a time. When you share, you drive, and the bar above the device shows who is in the session and who is driving. A teammate who wants to drive clicks **Take control** and drives at once, without asking. The previous driver keeps watching. While the device is starting or installing the app, **Take control** is refused with **The device is starting up or installing. Try again in a moment.** Everyone sees each other's pointers over the device, with their names. Up to 5 people can be in a session, you included, and each open browser tab counts as one.
+
+While the session is shared, **Restart the device** and **Capture flow** are not shown, even before anyone joins. A restart shuts the device down, and in a shared session that would take you out of it. Stop sharing to use them again.
+
+After you share, the button reads **Sharing** with the number of people in the session. Click it to see the same link and the people in the session, and to manage the share:
+
+- After **Reset link**, send the new link to anyone joining for the first time. People who already joined stay connected or can return until you stop sharing.
+- **Stop sharing** ends the session for everyone else. You keep the device and drive it.
+
+Only the person who shared the session sees these buttons.
+
+Leaving a shared session does not shut the device down while teammates are still in it. Open the current link to return. If you reload the original QA page while someone else is still in the session, you return as a viewer. When the last person leaves, the device waits for that person as described in [Return to a session](#return-to-a-session), then shuts down.
+
 ## Organize the device list {#organize-devices}
 
 The device list updates on its own when your operator adds or deletes a device. A deleted device that someone is using disappears when that session ends. A change shows within about a minute. If the list does not change, ask your operator.
@@ -105,6 +127,7 @@ Renaming and hiding change only the dashboard's list. The simulators and emulato
 | [Recordings](/testing/screenshots-and-recordings#recordings) | Record the device screen as a video and share it with the team. |
 | [Comments](/testing/comments) | Leave notes and images on the build. |
 | [Flow Capture](/testing/flow-capture) | Save the taps, swipes and typing you did in the session as a flow YAML. |
+| [Share a session](#share-a-session) | Send teammates a link to the same device. One person drives at a time. |
 | [Keyboard shortcuts](#keyboard-shortcuts) | Run common actions with one key combination. |
 
 The buttons sit in the toolbar to the left of the device, grouped by purpose. A button for a feature the Mac does not support is not shown.

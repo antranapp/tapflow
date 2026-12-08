@@ -116,7 +116,7 @@ function QASessionPage() {
     activeSessionId, deviceId, booting, status,
     connected, agentGroups,
     startDevice, resetDevice, handleBack, handleBackToMacs, handleSessionEnded,
-    resumed, send,
+    resumed, send, features, onShareOwnership,
   } = useAgentSession(os, (listed) => onListedRef.current(listed));
 
   const selectedSession = agentGroups.find((s) => s.agentName === selectedAgent);
@@ -192,6 +192,10 @@ function QASessionPage() {
         return;
       }
       stopResuming();
+      if (step.kind === 'attach') {
+        navigate(`/app-center/session/${encodeURIComponent(step.sessionId)}`, { replace: true });
+        return;
+      }
       if (step.kind === 'join') {
         setSelectedAgent(step.agentName);
         beginDevice(step.device, true);
@@ -362,6 +366,8 @@ function QASessionPage() {
                 onRecordingUploaded={handleRecordingUploaded}
                 onSessionEnded={onSessionEnded}
                 capturingSteps={me?.flowCapture}
+                onShareOwnership={onShareOwnership}
+                shareSupported={features.includes('session-share')}
               />
             </div>
           ) : selectedAgent ? (

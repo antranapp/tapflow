@@ -23,7 +23,7 @@ import { useIOSScreen } from '@/hooks/useIOSScreen';
 import { IOSDeviceScreen } from './IOSDeviceScreen';
 import { iosScreenLayout } from '@/lib/iosScreenLayout';
 import type { BinaryFrameHandler } from '@/lib/envelope';
-import type { MutableRefObject } from 'react';
+import type { MutableRefObject, ReactNode } from 'react';
 import type { PerfHook } from '@/components/perf/types';
 import { useClipboardBridge, isBridgedChord, type ClipboardMessageHandler } from '@/hooks/useClipboardBridge';
 import { toast } from 'sonner';
@@ -78,7 +78,8 @@ interface IOSViewerProps {
   onKbdToggle: () => void;
   /** Restart control (#628). Owned by `DeviceViewer`, which sequences the shutdown and the boot. */
   rebootPending: boolean;
-  onReboot: () => void;
+  /** Absent while the session is shared: a restart shuts the device down, which in a shared session is a leave. */
+  onReboot?: () => void;
   /** The toolbar's restart button, so `DeviceViewer` can put focus back on it after a restart. */
   restartButtonRef: MutableRefObject<HTMLButtonElement | null>;
   /** Flow Capture (#1125): whether the relay is keeping this person's steps — their own setting. Absent shows no
@@ -89,6 +90,8 @@ interface IOSViewerProps {
   captureOpen?: boolean;
   /** Opens Flow Capture's dialog; absent hides the button (capturing off, or no build to capture against). */
   onCaptureFlow?: () => void;
+  /** Drawn over the screen beside the pointer's marks: teammates' cursors in a shared session. */
+  shareOverlay?: ReactNode;
   captureButtonRef?: MutableRefObject<HTMLButtonElement | null>;
   /** Where Flow Capture's dialog reads the picture it shows the replay on. */
   captureSurfaceRef?: MutableRefObject<(() => CanvasImageSource | null) | null>;
@@ -107,7 +110,7 @@ export function IOSViewer({
   launching, chrome, formFactor,
   binaryFrameHandlerRef, clipboardHandlerRef, clipboardSupported, networkHandlerRef, networkSupported, onRecordingUploaded,
   swKeyboardVisible, swKeyboardPending, onKbdToggle,
-  rebootPending, onReboot, restartButtonRef, capturingSteps, captureOpen = false, onCaptureFlow, captureButtonRef, captureSurfaceRef,
+  rebootPending, onReboot, restartButtonRef, capturingSteps, captureOpen = false, onCaptureFlow, captureButtonRef, captureSurfaceRef, shareOverlay,
   perfHookRef, onStreamSize, postures,
 }: IOSViewerProps) {
   const { fps, frameCount } = useFps();
@@ -660,7 +663,7 @@ export function IOSViewer({
         deviceSlot={deviceSlot}
         launchSlot={launchSlot}
         network={networkSupported ? { position: network.position, steerable: network.steerable, reason: network.reason, pending: network.pending, onToggle: network.toggle } : undefined}
-        reboot={{ pending: rebootPending, onReboot, buttonRef: restartButtonRef }}
+        reboot={onReboot ? { pending: rebootPending, onReboot, buttonRef: restartButtonRef } : undefined}
         onCaptureFlow={onCaptureFlow}
         captureButtonRef={captureButtonRef}
       />
@@ -683,7 +686,7 @@ export function IOSViewer({
           }}
           buttons={{ hovered: hoveredButton, flashed: flashedButton, onHoverChange: setHoveredButton, onPress: pressFrameButton }}
           // The pointer's marks, in the device's own (possibly turned) space, where the screen sits in the frame.
-          overlay={<TouchMarksLayer tone="person" store={pointerMarks.store} place={placeOnIosFrame({ screenPctLeft, screenPctTop, screenPctW, screenPctH })} />}
+          overlay={<><TouchMarksLayer tone="person" store={pointerMarks.store} place={placeOnIosFrame({ screenPctLeft, screenPctTop, screenPctW, screenPctH })} />{shareOverlay}</>}
         />
 
         <SimulatorInfoCard

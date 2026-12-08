@@ -90,7 +90,7 @@ const APP_LOG_PID_RETRY_INTERVAL_MS = 250
 // split the protocol documents. Added last, after the handler and the boot-time reset, because the
 // string on its own is what puts a control on screen.
 const AGENT_CAPABILITIES: AgentCapability[] = [
-  'clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'touch-cancel',
+  'attach-running', 'clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'touch-cancel',
   'field-value', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe',
   'helper-policy',
 ]
@@ -2463,7 +2463,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     }
   }
 
-  private async handleDeviceBoot(sessionId: string, avdId: string, fullErase = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, runReset?: RunResetRequest, observeTouches = false): Promise<void> {
+  private async handleDeviceBoot(sessionId: string, avdId: string, fullErase = false, tier?: { secureContext: boolean; external: boolean }, requestId?: string, runReset?: RunResetRequest, observeTouches = false, attachRunning = false): Promise<void> {
     const state = this.deviceStates.get(sessionId)
     // Split, because the two halves are not the same kind of nothing. No open control channel means the
     // answer itself has nowhere to go, so this is the one abandonment that stays silent — and the caller
@@ -2495,6 +2495,10 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
 
       const target = devices.find((d) => d.id === avdId)
       if (!target) throw new PlatformError(`Device not found: ${avdId}`)
+
+      if (attachRunning && (target.status !== 'booted' || fullErase || runReset)) {
+        throw new PlatformError('Cannot attach to the shared emulator in its current state.')
+      }
 
       // `-wipe-data` is a **launch** argument, so an emulator that is already up cannot honour it
       // where it stands — the mirror of `simctl erase` refusing a booted device (#439). A device
@@ -2617,7 +2621,8 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       //
       // The report that follows is the first of the three unsolicited producers the protocol names.
       // Without it a viewer opening a session has no idea whether this device is on the network.
-      void this.resetNetworkForSession(sessionId, state, seq)
+      if (attachRunning) void this.reportNetworkState(sessionId, 'device-ready')
+      else void this.resetNetworkForSession(sessionId, state, seq)
       // At boot for the same reason, and after `device:ready` because it is never the boot's job:
       // a device that cannot be reconciled is logged and tried again next boot.
       void this.reconcileLeanForSession(sessionId, state, seq, launched)
@@ -2931,11 +2936,10 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       const probe = await this.settledProbe(avdId.replace(/^avd:/, ''))
       // **A boot may have started during the probe** — a tester pressing Back mid-boot and re-picking the
       // device inside the window. Its emulator is not ours to report on, and a late done would tell the
-      // relay the device is down in the middle of that boot. The asker still gets an answer; nothing else.
+      // relay the device is down in the middle of that boot. Even an id-less shutdown needs a terminal
+      // reply so the relay can allow sharing again.
       if (state.bootSeq !== seq || this.deviceStates.get(sessionId) !== state) {
-        if (requestId) {
-          this.sendMsg({ type: 'device:shutdown-error', sessionId, requestId, message: 'A boot started before the shutdown could be confirmed, so it was not completed.' })
-        }
+        this.sendMsg({ type: 'device:shutdown-error', sessionId, requestId, message: 'A boot started before the shutdown could be confirmed, so it was not completed.' })
         return
       }
       if (probe !== 'gone') {
@@ -3405,8 +3409,8 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         break
       }
       case 'device:boot': {
-        const { deviceId, resetMode, secureContext, external, runReset, observed, touchObservations } = msg.payload as { deviceId: string; resetMode?: 'app-only' | 'full-erase'; secureContext?: boolean; external?: boolean; runReset?: RunResetRequest; observed?: boolean; touchObservations?: boolean }
-        this.handleDeviceBoot(msg.sessionId, deviceId, resetMode === 'full-erase', { secureContext: !!secureContext, external: !!external }, msg.requestId, runReset, observed === true && touchObservations === true)
+        const { attachRunning, deviceId, resetMode, secureContext, external, runReset, observed, touchObservations } = msg.payload as { attachRunning?: boolean; deviceId: string; resetMode?: 'app-only' | 'full-erase'; secureContext?: boolean; external?: boolean; runReset?: RunResetRequest; observed?: boolean; touchObservations?: boolean }
+        this.handleDeviceBoot(msg.sessionId, deviceId, resetMode === 'full-erase', { secureContext: !!secureContext, external: !!external }, msg.requestId, runReset, observed === true && touchObservations === true, attachRunning === true)
           .catch((e) => logger.error('handleDeviceBoot failed:', e))
         break
       }

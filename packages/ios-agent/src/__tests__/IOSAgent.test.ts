@@ -1606,9 +1606,12 @@ describe('IOSAgent', () => {
       const queued: AppTouchReport[] = []
       const take = vi.spyOn(AppObserver.prototype, 'takeTouches').mockImplementation(async () => queued.splice(0))
       const sleeps = heldSleeps()
+      // A frozen clock that moves only by `ahead`: on the real one a slow runner spent more than the report's 1 ms
+      // between `before` and the agent noting the down, and the report then read as from before the gesture.
       let ahead = 0
+      const frozen = Date.now()
       const { agent, browser, internals, sent } = await bootedAgent(mockSimctl(true), false, {
-        touchPollSleep: sleeps.touchPollSleep, touchClock: () => Date.now() + ahead,
+        touchPollSleep: sleeps.touchPollSleep, touchClock: () => frozen + ahead,
       })
       internals.handleRelayMessage({ type: 'device:boot', sessionId: agent.sessionId!, requestId: 'rq-ds', payload: { deviceId: 'dev-1', observed: true, touchObservations: true } } as never)
       await vi.waitFor(() => expect(sent.some((m) => m.type === 'device:ready')).toBe(true), { timeout: 3000 })
@@ -1616,7 +1619,7 @@ describe('IOSAgent', () => {
       const helper = MockTouchHelper.mock.results.at(-1)!.value as { touchStart: { mockImplementationOnce: (f: () => boolean) => void } }
       // The write takes 10 ms of the agent's time.
       helper.touchStart.mockImplementationOnce(() => { ahead += 10; return true })
-      const before = Date.now() + ahead
+      const before = frozen + ahead
       internals.handleRelayMessage({ type: 'input:touch:start', sessionId: agent.sessionId!, payload: { x: 0.4, y: 0.5 } } as never)
       internals.handleRelayMessage({ type: 'input:touch:end', sessionId: agent.sessionId!, requestId: 'tap' } as never)
       await vi.waitFor(() => expect(sleeps.pending.length).toBe(1), { timeout: 2000 })
@@ -6109,6 +6112,27 @@ describe('IOSAgent', () => {
 
       agent.disconnect()
       browser.close()
+    })
+
+    it.each([true, false])('only attaches to an already running shared simulator (running=%s)', async (running) => {
+      const simctl = mockSimctl(running)
+      const agent = new IOSAgent({ intervalMs: 50 }, simctl)
+      await agent.connect(`ws://localhost:${port}`)
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      try {
+        await waitForOpen(browser)
+        const sessionId = agent.sessionId!
+        browser.send(JSON.stringify({ type: 'session:start', sessionId }))
+        await waitForType(browser, 'session:joined')
+        const outcome = waitForType(browser, running ? 'device:ready' : 'device:boot-error')
+        agent['handleRelayMessage']({ type: 'device:boot', sessionId, requestId: 'attach', payload: { deviceId: 'dev-1', attachRunning: true } })
+        await outcome
+        expect(simctl.boot).not.toHaveBeenCalled()
+        expect(simctl.erase).not.toHaveBeenCalled()
+      } finally {
+        agent.disconnect()
+        browser.close()
+      }
     })
 
     it('erases then retries boot when the device data is missing on disk (zombie auto-recovery)', async () => {

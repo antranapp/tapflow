@@ -178,6 +178,16 @@ export interface DeviceSummary extends DeviceReport {
   favourite?: true
   /** An Admin lets runner accounts lease this device. Only these are offered to a runner's `device:lease`. */
   runnerPool?: true
+  /** A person shared this session by link and people are in it (`share:*`). Absent from a relay without
+   *  `'session-share'`. Never carries the share token: the listing goes to every teammate. */
+  shared?: DeviceShared
+}
+
+export interface DeviceShared {
+  /** How many people are in the session, the driver included. */
+  participants: number
+  /** The asker shared it, or has been in it, so a `share:join` without the token is let back in. */
+  rejoinable?: true
 }
 
 export interface DeviceWaiting {
@@ -1572,8 +1582,10 @@ export interface AgentsListed {
  *  `'launch-options'`: `app:launch` carries `arguments` and `env` through. An older relay's validator strips both and
  *  still answers `app:launch-done`, so a client checks this before sending either.
  *  `'capture-observe'`: the relay takes `capture:observe` (L6a). An older one drops it unanswered while still passing an
- *  agent's `capture-observe` capability through, so a client needs both before it sends one. */
-export type RelayFeature = 'device-lease' | 'launch-options' | 'capture-observe'
+ *  agent's `capture-observe` capability through, so a client needs both before it sends one.
+ *  `'session-share'`: the relay takes the `share:*` messages (a person's session shared by link). An older one
+ *  drops them unanswered, so the dashboard shows Share and the shared-session page only on this marker. */
+export type RelayFeature = 'device-lease' | 'launch-options' | 'capture-observe' | 'session-share'
 
 export interface SessionJoined {
   type: 'session:joined'
@@ -1797,6 +1809,111 @@ export interface WatchAction {
   action: WatchActionKind
 }
 
+// ── Session sharing (`'session-share'`) ──────────────────────────────────────
+//
+// A person's session shared by link with signed-in teammates. One participant drives (the session's holder,
+// whose input reaches the device); the others view and point. Taking control is a swap of the holder inside
+// the relay, never a `session:start`, `device:boot` or `app:install` — and while a share is open the relay
+// refuses or rewrites anything that would wipe the app (a reset boot, a reinstall, a run reset, clearing app
+// data), whoever sends it. Cursors are relayed and never reach the agent, a capture or a log.
+
+/** The link returned by `share:open`. Rotation sends the new link to its requester and the sharer's other
+ *  tabs in the session. `shareUrl` follows `SessionJoined.watchUrl`'s rule: present only when the relay knows an
+ *  address teammates can open. */
+export interface ShareOpened {
+  type: 'share:opened'
+  sessionId: string
+  token: string
+  shareUrl?: string
+}
+
+/** Why a `share:*` request was refused. One member per thing the asker says differently. */
+export type ShareRefusal =
+  /** No such session, or it is not shared any more. */
+  | 'session-not-found'
+  /** This connection may not join: an unauthenticated loopback socket, or not the sharer for a sharer-only
+   *  request (`share:open`, `share:rotate`, `share:close`). */
+  | 'not-permitted'
+  /** The supplied token is wrong or was rotated, or a new participant omitted it. */
+  | 'bad-token'
+  /** The session cannot be shared: nobody holds it, or an AI client does. */
+  | 'not-shareable'
+  /** The session already has as many people as the relay allows. */
+  | 'participants-full'
+  /** Control is changing hands at a bad moment — a boot or an install is in flight. Ask again shortly. */
+  | 'busy-switching'
+
+export interface ShareRefused extends SessionScoped {
+  type: 'share:refused'
+  /** Which request was refused. */
+  request: 'share:open' | 'share:join' | 'share:take' | 'share:rotate' | 'share:close'
+  reason: ShareRefusal
+  message: string
+}
+
+/** The relay admitted this socket to a shared session. The session's cached state follows, as it does for a
+ *  re-join (chrome, device info, postures, ready). `buildId` is the build the relay last installed there, so the
+ *  page can show what is being tested; absent when the relay has no record. */
+export interface ShareJoined {
+  type: 'share:joined'
+  sessionId: string
+  deviceId: string
+  capabilities: string[]
+  buildId?: number
+}
+
+export interface ShareParticipant {
+  /** Stable for the life of the participant's connection; not a user id or an owner key. */
+  id: string
+  name: string
+  /** One of a fixed palette, so the same participant draws the same colour on every screen. */
+  color: string
+}
+
+/** Who is in the session and who drives. Sent to every participant on every change, built per recipient
+ *  (`you`). Also the control-change message: `driver` moving is a hand-over. */
+export interface SharePresence {
+  type: 'share:presence'
+  sessionId: string
+  /** The recipient's own participant id. */
+  you: string
+  /** The driving participant, or null while nobody drives (the driver left and nobody took control). */
+  driver: string | null
+  /** A participant of the account that opened the share. */
+  sharer: string | null
+  /** Whether the recipient belongs to the account that can rotate or stop sharing. */
+  isSharer?: boolean
+  participants: ShareParticipant[]
+}
+
+/** Another participant's pointer, in the same normalized space as `input:touch` (0..1 of the screen).
+ *  `hidden`: the pointer left the screen. Movement is best-effort. A final position and hide complete the sequence. */
+export interface SharePeerCursor {
+  type: 'share:peer-cursor'
+  sessionId: string
+  from: string
+  x: number
+  y: number
+  space?: PointSpace
+  hidden?: true
+}
+
+/** Why this socket is no longer in a shared session. */
+export type ShareEndReason =
+  /** The session ended: its agent left, or the device was shut down. */
+  | 'session-ended'
+  /** The sharer stopped sharing. Sent to everyone else, who leave, and to the socket that keeps the device (the
+   *  sharer's), whose page then shows a plain session again. */
+  | 'share-closed'
+
+export interface ShareEnded {
+  type: 'share:ended'
+  sessionId: string
+  reason: ShareEndReason
+  /** This recipient retains the ordinary session after sharing stops. */
+  kept?: true
+}
+
 /** Messages the relay originates and no agent sends. */
 /**
  * A person's boot the relay is holding until another boot on the same Mac has settled, or until the Mac's critical
@@ -1869,6 +1986,12 @@ export type RelayToBrowser =
   | WatchHolderLeft
   | WatchEnded
   | WatchAction
+  | ShareOpened
+  | ShareRefused
+  | ShareJoined
+  | SharePresence
+  | SharePeerCursor
+  | ShareEnded
   | CaptureObserveDone
   | CaptureObserveError
   | CaptureObservation
@@ -2539,6 +2662,61 @@ export interface WatchStop {
   sessionId: string
 }
 
+/** Share the session this socket holds: mint its link, or return the open link to its sharer. Answered by `share:opened` or
+ *  `share:refused`. Only for a session held by a person (`clientKind` dashboard or absent). */
+export interface ShareOpen {
+  type: 'share:open'
+  sessionId: string
+}
+
+/**
+ * Join a shared session by link. Requires a signed-in dashboard cookie and
+ * either the token, or to be the sharer or someone already let in (a reload). Answered by `share:joined` then
+ * `share:presence`, or `share:refused`. Joins as a viewer: the device is never booted, installed or reset by it.
+ */
+export interface ShareJoin {
+  type: 'share:join'
+  sessionId: string
+  token?: string
+}
+
+/** Leave a shared session. Unanswered; closing the socket does the same. The last person to leave starts the
+ *  device's usual idle countdown. */
+export interface ShareLeave {
+  type: 'share:leave'
+  sessionId: string
+}
+
+/** Take control: this participant drives and the previous driver becomes a viewer. Answered by
+ *  `share:presence`, or `share:refused` (`busy-switching` while a boot or install is in flight). */
+export interface ShareTake {
+  type: 'share:take'
+  sessionId: string
+}
+
+/** Mint a new token and keep everyone in. The old link stops letting new people in. Requires the sharer’s dashboard cookie. */
+export interface ShareRotate {
+  type: 'share:rotate'
+  sessionId: string
+}
+
+/** Stop sharing. Everyone but the sharer leaves with `share:ended` (`share-closed`); the sharer drives.
+ *  Requires the sharer’s dashboard cookie. */
+export interface ShareClose {
+  type: 'share:close'
+  sessionId: string
+}
+
+/** This participant's pointer over the device, as `SharePeerCursor`. Intermediate moves can be dropped past a rate limit. */
+export interface ShareCursor {
+  type: 'share:cursor'
+  sessionId: string
+  x: number
+  y: number
+  space?: PointSpace
+  hidden?: true
+}
+
 // The relay handles `session:end`, but nothing in this repo sends it — the dashboard and
 // mcp-server both use `session:leave`. Kept because the relay's handler is the contract for any
 // client that does send it; remove it here only together with that handler.
@@ -2552,7 +2730,7 @@ export interface SessionLeave {
   sessionId: string
 }
 
-// `external`, `automation`, `observed` and `touchObservations` are added by the relay on the way through — the browser never sets them.
+// `attachRunning`, `external`, `automation`, `observed` and `touchObservations` are added by the relay on the way through — the browser never sets them.
 // Undeclared on purpose: the parser strips them from what a browser sends, and the relay sets them after it.
 // `observed`: the booting person is one Flow Capture records — what the iOS agent turns touch observation and app
 // accessibility on by. Not gated by the Mac's memory: neither starts anything on the Mac.
@@ -2561,7 +2739,9 @@ export interface DeviceBoot {
   sessionId: string
   /**
    * Required, unlike every reply in this pair. Absence has no legitimate meaning on the request side —
-   * nothing originates a boot but a browser, so there is no producer for an id-less one to belong to.
+   * every boot is a request someone made: a browser's, or the relay's own boot of a shared session's device
+   * after an agent restart while nobody drives, for which the relay mints the id itself. So there is no
+   * producer for an id-less one to belong to.
    * This is what puts `device:boot` inside 「No fallback, and one policy at the door」: required is what
    * `correlatedRequestsGated` derives its set from, and what makes the relay's door gate reachable.
    *
@@ -2886,5 +3066,12 @@ export type BrowserToRelay =
   | NetworkSet
   | WatchStart
   | WatchStop
+  | ShareOpen
+  | ShareJoin
+  | ShareLeave
+  | ShareTake
+  | ShareRotate
+  | ShareClose
+  | ShareCursor
   | SessionActivity
 

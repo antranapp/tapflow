@@ -21,7 +21,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import type { AndroidButton, PosturesPayload } from '@/lib/types'
 import type { BinaryFrameHandler } from '@/lib/envelope'
 import { androidToNorm as toNormPure, toPinchFingers as makePinchFingers, placeTurnedFrame, turnedSize, overlaySpace, turnPoint, type Turn } from '@/lib/coordinate-transform';
-import type { MutableRefObject } from 'react';
+import type { MutableRefObject, ReactNode } from 'react';
 import type { PerfHook } from '@/components/perf/types';
 import { useClipboardBridge, isBridgedChord, type ClipboardMessageHandler } from '@/hooks/useClipboardBridge';
 import { toast } from 'sonner';
@@ -62,7 +62,8 @@ interface AndroidViewerProps {
   onRecordingUploaded?: () => void;
   /** Restart control (#628). Owned by `DeviceViewer`, which sequences the shutdown and the boot. */
   rebootPending: boolean;
-  onReboot: () => void;
+  /** Absent while the session is shared: a restart shuts the device down, which in a shared session is a leave. */
+  onReboot?: () => void;
   /** The toolbar's restart button, so `DeviceViewer` can put focus back on it after a restart. */
   restartButtonRef: MutableRefObject<HTMLButtonElement | null>;
   /** Flow Capture (#1125): whether the relay is keeping this person's steps — their own setting. Absent shows no
@@ -73,6 +74,8 @@ interface AndroidViewerProps {
   captureOpen?: boolean;
   /** Opens Flow Capture's dialog; absent hides the button (capturing off, or no build to capture against). */
   onCaptureFlow?: () => void;
+  /** Drawn over the screen beside the pointer's marks: teammates' cursors in a shared session. */
+  shareOverlay?: ReactNode;
   captureButtonRef?: MutableRefObject<HTMLButtonElement | null>;
   /** Where Flow Capture's dialog reads the picture it shows the replay on. */
   captureSurfaceRef?: MutableRefObject<(() => CanvasImageSource | null) | null>;
@@ -98,7 +101,7 @@ export function AndroidViewer({
   deviceReady, installing, installed, installError, bootError, bootWaiting, servicesOff,
   launching, androidButtons,
   binaryFrameHandlerRef, clipboardHandlerRef, clipboardSupported, networkHandlerRef, networkSupported, onRecordingUploaded,
-  rebootPending, onReboot, restartButtonRef, capturingSteps, captureOpen = false, onCaptureFlow, captureButtonRef, captureSurfaceRef,
+  rebootPending, onReboot, restartButtonRef, capturingSteps, captureOpen = false, onCaptureFlow, captureButtonRef, captureSurfaceRef, shareOverlay,
   screenWidth, screenHeight, cornerRadius, postures, streamRotation = 0, bodyRotation,
   perfHookRef,
 }: AndroidViewerProps) {
@@ -583,7 +586,7 @@ export function AndroidViewer({
         deviceSlot={deviceSlot}
         launchSlot={launchSlot}
         network={networkSupported ? { position: network.position, steerable: network.steerable, reason: network.reason, pending: network.pending, onToggle: network.toggle } : undefined}
-        reboot={{ pending: rebootPending, onReboot, buttonRef: restartButtonRef }}
+        reboot={onReboot ? { pending: rebootPending, onReboot, buttonRef: restartButtonRef } : undefined}
         onCaptureFlow={onCaptureFlow}
         captureButtonRef={captureButtonRef}
       />
@@ -604,11 +607,11 @@ export function AndroidViewer({
           // turns the picture back by its correction; portrait content held landscape is turned a quarter by CSS inside
           // a landscape box, undone here as `androidToNorm` does it (portrait x = yv, y = 1 − xv). Missing that, a point
           // at the box's top right was drawn at its top left (review).
-          overlay={<TouchMarksLayer tone="person" store={pointerMarks.store} place={(x, y) => {
+          overlay={<><TouchMarksLayer tone="person" store={pointerMarks.store} place={(x, y) => {
             if (needsCSSRotation) return { left: 1 - y, top: x }
             const p = turnPoint({ x, y }, ((360 - screenTurn) % 360) as Turn)
             return { left: p.x, top: p.y }
-          }} />}
+          }} />{shareOverlay}</>}
         />
 
         <SimulatorInfoCard

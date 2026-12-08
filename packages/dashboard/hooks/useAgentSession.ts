@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useRelay } from '@/hooks/useRelay'
 import type { DeviceSummary, BrowserInbound, SessionInfo } from '@/lib/types'
-import type { FormFactor } from '@tapflowio/protocol'
+import type { FormFactor, RelayFeature } from '@tapflowio/protocol'
 
 /**
  * `onListed` runs on every device listing, in the message handler: what a page decides from a listing (#1087's
@@ -9,6 +9,9 @@ import type { FormFactor } from '@tapflowio/protocol'
  */
 export function useAgentSession(os: string, onListed?: (sessions: SessionInfo[]) => void) {
   const [sessions, setSessions] = useState<SessionInfo[]>([])
+  // What this relay understands beyond the base protocol (`AgentsListed.features`): an older one omits it, and a
+  // control gated on a feature then stays hidden rather than sending a message the relay would drop.
+  const [features, setFeatures] = useState<RelayFeature[]>([])
   // Whether the active device was entered as a return to the tester's own session: its viewer then keeps the
   // installed app from the first install on (`DeviceViewer`'s `resume`).
   const [resumed, setResumed] = useState(false)
@@ -26,6 +29,10 @@ export function useAgentSession(os: string, onListed?: (sessions: SessionInfo[])
   const [status, setStatus] = useState('')
 
   // ref to avoid stale closure in shutdown callbacks
+  const sharedSessionRef = useRef<string | null>(null)
+  const onShareOwnership = useCallback((sessionId: string, shared: boolean) => {
+    sharedSessionRef.current = shared ? sessionId : null
+  }, [])
   const activeSessionRef = useRef({ sessionId: activeSessionId, deviceId })
   useEffect(() => {
     activeSessionRef.current = { sessionId: activeSessionId, deviceId }
@@ -34,6 +41,7 @@ export function useAgentSession(os: string, onListed?: (sessions: SessionInfo[])
   const handleMessage = useCallback((msg: BrowserInbound) => {
     if (msg.type === 'agents:listed') {
       setSessions(msg.sessions)
+      setFeatures(msg.features ?? [])
       const { deviceId: active } = activeSessionRef.current
       const known = active ? msg.sessions.flatMap((s) => s.devices).find((d) => d.id === active)?.formFactor : undefined
       if (known) setActiveFormFactor(known)
@@ -67,7 +75,7 @@ export function useAgentSession(os: string, onListed?: (sessions: SessionInfo[])
   useLayoutEffect(() => {
     return () => {
       const { sessionId, deviceId: dId } = activeSessionRef.current
-      if (sessionId && dId) {
+      if (sessionId && dId && sharedSessionRef.current !== sessionId) {
         send({ type: 'device:shutdown', sessionId, payload: { deviceId: dId } })
       }
     }
@@ -76,6 +84,7 @@ export function useAgentSession(os: string, onListed?: (sessions: SessionInfo[])
   const agentGroups = sessions.filter((s) => s.devices.some((d) => d.platform === os))
 
   const startDevice = useCallback((d: DeviceSummary, opts: { resume?: boolean } = {}) => {
+    sharedSessionRef.current = null
     setResumed(opts.resume === true)
     setActiveFormFactor(d.formFactor)
     setDeviceId(d.id)
@@ -88,7 +97,7 @@ export function useAgentSession(os: string, onListed?: (sessions: SessionInfo[])
 
   const handleBack = useCallback(() => {
     const { sessionId, deviceId: dId } = activeSessionRef.current
-    if (sessionId && dId) {
+    if (sessionId && dId && sharedSessionRef.current !== sessionId) {
       send({ type: 'device:shutdown', sessionId, payload: { deviceId: dId } })
     }
     setActiveSessionId(null)
@@ -99,7 +108,7 @@ export function useAgentSession(os: string, onListed?: (sessions: SessionInfo[])
 
   const handleBackToMacs = useCallback(() => {
     const { sessionId, deviceId: dId } = activeSessionRef.current
-    if (sessionId && dId) {
+    if (sessionId && dId && sharedSessionRef.current !== sessionId) {
       send({ type: 'device:shutdown', sessionId, payload: { deviceId: dId } })
     }
     setActiveSessionId(null)
@@ -132,6 +141,8 @@ export function useAgentSession(os: string, onListed?: (sessions: SessionInfo[])
 
   return {
     sessions,
+    onShareOwnership,
+    features,
     activeFormFactor,
     selectedAgent,
     setSelectedAgent,

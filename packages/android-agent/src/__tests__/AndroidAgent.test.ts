@@ -814,6 +814,17 @@ describe('AndroidAgent', () => {
 
     afterEach(() => { agent?.disconnect(); browser?.close() })
 
+    it('reports airplane mode on a running shared emulator without changing it', async () => {
+      await session(withAirplane(true))
+      internals(agent).handleRelayMessage({
+        type: 'device:boot', sessionId: agent.sessionId!, requestId: 'attach',
+        payload: { deviceId: 'avd:Pixel_8_API_34', attachRunning: true },
+      })
+      const report = await waitForType<NetworkState>(browser, 'network:state')
+      expect(report.payload).toEqual({ offline: true, available: true })
+      expect(adb.setAirplaneMode).not.toHaveBeenCalled()
+    })
+
     it('takes the device offline and answers with the state', async () => {
       await session(withAirplane(false))
       set(true)
@@ -1449,6 +1460,25 @@ describe('AndroidAgent', () => {
         vi.mocked(stopEmulatorProcess).mockClear()
       })
       afterEach(() => vi.mocked(probeEmulator).mockReturnValue({ state: 'gone' }))
+
+      it('reports an offline shared emulator without launching it', async () => {
+        const agent = new AndroidAgent({}, mockAdb(false))
+        await agent.connect(`ws://localhost:${port}`)
+        const browser = new WebSocket(`ws://localhost:${port}`)
+        try {
+          await waitForOpen(browser)
+          const sessionId = agent.sessionId!
+          browser.send(JSON.stringify({ type: 'session:start', sessionId }))
+          await waitForType(browser, 'session:joined')
+          const outcome = waitForType(browser, 'device:boot-error')
+          internals(agent).handleRelayMessage({ type: 'device:boot', sessionId, requestId: 'attach', payload: { deviceId: 'avd:Pixel_8_API_34', attachRunning: true } })
+          await outcome
+          expect(launcherOf(agent).launch).not.toHaveBeenCalled()
+        } finally {
+          agent.disconnect()
+          browser.close()
+        }
+      })
 
       it('launches with wipeData when the toggle was armed', async () => {
         const agent = new AndroidAgent({}, mockAdb(false))
@@ -4309,7 +4339,7 @@ describe('AndroidAgent', () => {
           expect(probeEmulator).toHaveBeenCalledTimes(1)
         })
 
-        it('leaves the device to a boot that started while it was confirming', async () => {
+        it.each(['rq-overtaken', undefined])('settles a shutdown (%s) overtaken by a boot while confirming', async (requestId) => {
           // Back pressed mid-boot, then the device re-picked inside the window. Without the check the
           // probe's later `gone` is answered done — telling the relay the device is down in the middle
           // of the new boot — and clears the serial that boot is about to use.
@@ -4320,9 +4350,9 @@ describe('AndroidAgent', () => {
 
           const done = waitForTypeOrNull(browser, 'device:shutdown-done', 400)
           const err = waitForType(browser, 'device:shutdown-error')
-          inject({ type: 'device:shutdown', requestId: 'rq-overtaken', payload: { deviceId: 'avd:Pixel_8_API_34' } })
+          inject({ type: 'device:shutdown', requestId, payload: { deviceId: 'avd:Pixel_8_API_34' } })
           const msg = await err
-          expect(msg['requestId']).toBe('rq-overtaken')
+          expect(msg['requestId']).toBe(requestId)
           expect(msg['message']).toContain('A boot started')
           expect(await done).toBeNull()
           expect(adb.getSerial('avd:Pixel_8_API_34')).toBe('emulator-5554')

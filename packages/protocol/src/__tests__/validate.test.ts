@@ -638,3 +638,23 @@ describe('a touch landing', () => {
     expect(directionOf('capture:landed')).toBe('agent')
   })
 })
+
+describe('share frames', () => {
+  it('admits a join with and without a token, and refuses an empty one', () => {
+    expect(ok({ type: 'share:join', sessionId: 's1', token: 'abc' }).msg).toMatchObject({ token: 'abc' })
+    expect(ok({ type: 'share:join', sessionId: 's1' }).msg).toMatchObject({ type: 'share:join' })
+    expect(parseInbound({ type: 'share:join', sessionId: 's1', token: '' }).ok).toBe(false)
+  })
+
+  it('takes a cursor inside the screen and drops one outside it', () => {
+    expect(ok({ type: 'share:cursor', sessionId: 's1', x: 0.5, y: 1 }).msg).toMatchObject({ x: 0.5, y: 1 })
+    expect(parseInbound({ type: 'share:cursor', sessionId: 's1', x: 1.2, y: 0.5 }).ok).toBe(false)
+    expect(parseInbound({ type: 'share:cursor', sessionId: 's1', x: -0.1, y: 0.5 }).ok).toBe(false)
+  })
+
+  it('files every share request under the browser direction', () => {
+    for (const type of ['share:open', 'share:join', 'share:leave', 'share:take', 'share:rotate', 'share:close', 'share:cursor'] as const) {
+      expect(directionOf(type)).toBe('browser')
+    }
+  })
+})

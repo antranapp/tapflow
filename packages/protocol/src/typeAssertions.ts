@@ -28,6 +28,8 @@ import type {
   NetworkRequestState,
   InputPosture, DevicePostures,
   WatchStart, WatchStop, WatchStarted, WatchRefused, RunnerRefused, WatchHolderLeft, WatchEnded, WatchAction, SessionActivity,
+  ShareOpen, ShareJoin, ShareLeave, ShareTake, ShareRotate, ShareClose, ShareCursor,
+  ShareOpened, ShareRefused, ShareJoined, SharePresence, SharePeerCursor, ShareEnded,
 } from './index.js'
 
 // ── must NOT compile ─────────────────────────────────────────────────────────
@@ -260,6 +262,19 @@ export const _RunnerRefused: RunnerRefused['type'] = 'runner:refused'
 export const _WatchHolderLeft: WatchHolderLeft['type'] = 'watch:holder-left'
 export const _WatchEnded: WatchEnded['type'] = 'watch:ended'
 export const _WatchAction: WatchAction['type'] = 'watch:action'
+export const _ShareOpen: ShareOpen['type'] = 'share:open'
+export const _ShareJoin: ShareJoin['type'] = 'share:join'
+export const _ShareLeave: ShareLeave['type'] = 'share:leave'
+export const _ShareTake: ShareTake['type'] = 'share:take'
+export const _ShareRotate: ShareRotate['type'] = 'share:rotate'
+export const _ShareClose: ShareClose['type'] = 'share:close'
+export const _ShareCursor: ShareCursor['type'] = 'share:cursor'
+export const _ShareOpened: ShareOpened['type'] = 'share:opened'
+export const _ShareRefused: ShareRefused['type'] = 'share:refused'
+export const _ShareJoined: ShareJoined['type'] = 'share:joined'
+export const _SharePresence: SharePresence['type'] = 'share:presence'
+export const _SharePeerCursor: SharePeerCursor['type'] = 'share:peer-cursor'
+export const _ShareEnded: ShareEnded['type'] = 'share:ended'
 export const _SessionActivity: SessionActivity['type'] = 'session:activity'
 
 // ── membership: what a browser may send, and what an agent produces, do not overlap ──────────────

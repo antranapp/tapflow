@@ -226,6 +226,34 @@ iOS build format: `.app.zip` **or** `.tar.gz`/`.tgz` (EAS `eas build` simulator 
     address; otherwise omitted and the client builds the link from the address it dialled.
   - **An unauthenticated loopback socket may hold a session but never watch** — any browser on the relay's Mac
     reaches loopback without a credential. `mayWatch` is decided once at the handshake.
+- **A person's session can be shared by link** (`share:*`). Signed-in teammates join the running device as it
+  is, one of them drives, and anyone takes control at once. The promise is that **nothing anyone in the session does
+  wipes the app**, and the relay enforces it rather than trusting each page to:
+  - **Participants are an index in `SessionManager`, apart from watchers, and the driver is the owner.** Everything
+    keyed on `owner`/`browserSocket` (input gating, acks, app logs, audio, the holder's keyframe sender) follows a
+    take-over for free. `handOver` swaps the owner fields and never calls `join()`: a join evicts, counts as a new
+    person (#1134's keyboard reset) and puts the joiner's viewer on the boot and install path.
+  - **While sharing is open, a boot is rewritten to `app-only` with no `runReset`, an install of the build already
+    there is answered from `Session.installed` (`keepIfInstalled` forced), and any other install, `app:clear-state`
+    and `device:run-reset` are refused with "Stop sharing first".** Rewritten rather than refused for the boot: a
+    driver's viewer needs one after a reconnect.
+  - **`isHeld` is the one "in use" predicate** — an owner *or* participants — for the lease, capacity shutdown,
+    `goneAndVacant`, `mayShutDown` and the listing's `busy`. An empty driver seat is not a free device.
+  - **A participant's `device:shutdown` is a leave**, from any of its client's sockets (the dashboard's teardown races
+    its viewer socket's close); anyone else's is refused. The share ends at the last leave, and only then does the
+    idle countdown start, waiting for that person (#1087's resume).
+  - **The relay restores the shared stream on an agent restart** (`rebootShared`, app-only, a minted id).
+    This works even when the driver changes during the rebind. A take-over is refused (`busy-switching`) while a boot or install is in flight.
+  - **Cursor movement is rate-limited per socket (30/s on the injected clock) and skipped under backpressure. A
+    departure sends one hide for a visible cursor. The last skipped position can precede it when the peer has room. Cursor frames never reach the
+    agent, a capture or a log.**
+  - Opening, joining, taking control, resetting the link and stopping sharing require a signed-in dashboard cookie. The socket that will drive must also carry this cookie.
+    A clear-state or shutdown blocks opening a ready device for sharing until the agent answers, rebinds or the 60-second deadline passes. Only the sharer can retrieve the open link, including
+    from a participating tab that is watching. A new participant needs the current invitation token.
+    **A person who was in may come back without it until the share ends** — so Reset link keeps out newcomers only,
+    and Stop sharing is what removes someone.
+    `sessionShare.test.ts` holds the rules and `sessionShare.relay.test.ts` the wiring — what the agent actually
+    receives, through the tunnel port with two signed-in users.
 - JWTs are issued based on team invite links.
 - **Every address handed to someone else is decided in `lib/publicUrl.ts`** — invite mail, the link the dashboard copies, CORS, and what `/api/v1/relay/host` reports. Never from the `Host` header (#6). A tunnel's `publicUrl` is for teammates' browsers and `relay.url` is where agents connect, so the endpoint reports them separately. **What a tunnel actually did beats what config says**: config names a tunnel but not whether it came up or at which address (Tailscale's is detected, #794), so an entry point that starts one passes the outcome as the `RelayServer` `tunnel` option, and the CLI starts the tunnel before the relay for that reason. No option means no entry point manages a tunnel, and config is trusted — the standalone `server.ts` case. `scripts/__tests__/teammateUrlsSingleSource.test.mjs` holds that only `publicUrl.ts` and `config.ts` read those two settings.
 - Serves the `public/` directory as HTTP static files (dashboard build output).
