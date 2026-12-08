@@ -427,6 +427,9 @@ describe('browser-inbound routing matches the protocol union', () => {
       // The app log watch: relay-made, sent only to an agent naming `app-log-watch`, for a dashboard holder.
       'app:logs:watch': 'bundleId sessionId watchId',
       'app:logs:unwatch': 'sessionId watchId',
+      // An admin's read or save of the agent's optional host helpers: relay-made, sent only to the agent socket
+      // registered last for that identity and platform, and only one naming `helper-policy`. Session-less.
+      'agent:helpers:request': 'requestId set?',
     },
     RelayToBrowser: {
       'agents:listed': 'features? sessions',

@@ -53,7 +53,7 @@
 import * as z from 'zod'
 
 import type {
-  AgentDevices, AgentRegister, AgentResourceReport, AgentsList, AppClearState, AppClearStateDone,
+  AgentDevices, AgentHelpersResponse, AgentRegister, AgentResourceReport, AgentsList, AppClearState, AppClearStateDone,
   AppLog,
   AppLogRun,
   AppClearStateError, AppInstallDone, AppInstallError, AppInstallToRelay, AppLaunchDone,
@@ -359,6 +359,18 @@ const AGENT_CONSUMED = {
     // The same device object as the register's, so the two cannot drift: a list the relay takes at
     // registration it takes on a refresh too. Required here — an empty list is a list, an absent one is not.
     devices: deviceReports,
+  }),
+  // The answer to the relay's own `agent:helpers:request`, consumed by the Admin settings route. A helper the relay
+  // cannot read is refused with the frame: the route answers 504 rather than show an admin a policy it half-parsed.
+  'agent:helpers:response': z.object({
+    type: z.literal('agent:helpers:response'), requestId,
+    scope: z.object({ platform: z.string().max(64), account: z.string().max(256) }),
+    helpers: z.array(z.object({
+      id: z.string().min(1).max(64), label: z.string().max(200), affects: z.string().max(1000),
+      saved: z.boolean(), running: z.boolean(),
+      runningSource: z.enum(['default', 'saved', 'host-override', 'unreadable']),
+    })).max(32),
+    error: z.string().max(1000).optional(),
   }),
   'agent:resources': z.object({
     type: z.literal('agent:resources'),
@@ -782,6 +794,7 @@ type _SessionActivity = Assert<V<'session:activity', SessionActivity>>
 type _AgentRegister = Assert<V<'agent:register', AgentRegister>>
 type _AgentResources = Assert<V<'agent:resources', AgentResourceReport>>
 type _AgentDevices = Assert<V<'agent:devices', AgentDevices>>
+type _AgentHelpersResponse = Assert<V<'agent:helpers:response', AgentHelpersResponse>>
 type _ScreenshotDone = Assert<V<'screenshot:done', ScreenshotDone>>
 type _ScreenshotError = Assert<V<'screenshot:error', ScreenshotError>>
 type _UiTreeResponse = Assert<V<'ui:tree:response', UiTreeResponse>>

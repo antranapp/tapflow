@@ -83,6 +83,9 @@ export interface Device {
 // `reach`: the agent answers `ui:reach:request` with where a touch meant for an element lands, judged by the platform
 // (#1125). The relay answers `unknown` for an agent without it, so a client taps the frame's centre and says so.
 //
+// `helper-policy`: the agent answers `agent:helpers:request` with its optional host helpers' saved and running policy,
+// and saves a change for its next start. The relay's Admin settings route sends it only to an agent that names this.
+//
 // **The vocabulary, not a declaration (#700).** This is every capability any agent can name. What one
 // agent *implements* is its own list, typed against this — an agent that announced the whole set
 // would start claiming a feature the moment another platform gained it. Same split as
@@ -92,7 +95,7 @@ export interface Device {
 // gates through `hasCapability` and a rename fails to compile there. The dashboard still cannot, and
 // `scripts/__tests__/agentCapabilityConsumers.test.mjs` holds its literals against this array.
 // An attach-running boot restores the stream only if the device is already running.
-export const KNOWN_AGENT_CAPABILITIES = ['attach-running', 'clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'launch-env', 'touch-cancel', 'field-value', 'keyboard-reset', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe'] as const
+export const KNOWN_AGENT_CAPABILITIES = ['attach-running', 'clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'launch-env', 'touch-cancel', 'field-value', 'keyboard-reset', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe', 'helper-policy'] as const
 export type AgentCapability = (typeof KNOWN_AGENT_CAPABILITIES)[number]
 
 export function isAgentCapability(s: string): s is AgentCapability {

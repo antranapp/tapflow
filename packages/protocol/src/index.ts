@@ -559,6 +559,51 @@ export interface AgentRegistered {
   features?: RelayAgentFeature[]
 }
 
+/**
+ * Ask one agent for its helper policy, and optionally save a change to it (Admin settings). Sessionless: it is about
+ * the agent process, not a device. Sent only to an agent that named `'helper-policy'`, and only to the socket the relay
+ * holds for that agent's identity and platform; the reply is accepted only from that socket, by `requestId`.
+ *
+ * **A saved change applies when that agent restarts.** Nothing is applied while it runs: `running` in the reply is the
+ * policy the process read at start, and `saved` is what the next start will read.
+ */
+export interface AgentHelpersRequest {
+  type: 'agent:helpers:request'
+  requestId: string
+  /** Helper id → enabled, saved for the next start. Absent: read only. */
+  set?: Record<string, boolean>
+}
+
+/** Where a helper's running value came from. `host-override` is an on-host setting (an environment variable on the
+ *  agent's Mac) that a saved value cannot lift; `unreadable` is a policy file that exists and could not be read, which
+ *  turns every helper off rather than on. */
+export type HelperPolicySource = 'default' | 'saved' | 'host-override' | 'unreadable'
+
+export interface AgentHelperState {
+  /** Stable id, open on purpose: a platform names its own helpers. */
+  id: string
+  label: string
+  /** What stops working while the helper is off, in a sentence for an admin. */
+  affects: string
+  /** What the next start of this agent will use. */
+  saved: boolean
+  /** What this agent process is using now. */
+  running: boolean
+  runningSource: HelperPolicySource
+}
+
+/** The agent's answer to `agent:helpers:request`. Scoped to the process that answers: one platform, one macOS account
+ *  on one Mac. Another platform's agent on the same Mac keeps its own policy and answers for itself. */
+export interface AgentHelpersResponse {
+  type: 'agent:helpers:response'
+  requestId: string
+  scope: { platform: string; account: string }
+  helpers: AgentHelperState[]
+  /** Present when the request could not be applied: an unknown helper id, or the policy file could not be written.
+   *  `helpers` still describes what is saved and running. */
+  error?: string
+}
+
 /** Values of `AgentRegistered.features`. An agent meeting one it does not know ignores it.
  *  `'device-updates'`: the relay takes `agent:devices` and answers `agent:devices-applied`.
  *  `'touch-landings'`: the relay takes `capture:landed` (#1214).
@@ -871,6 +916,7 @@ export interface CaptureObservation {
 export type RelayToAgent =
   | AgentRegistered
   | AgentDevicesApplied
+  | AgentHelpersRequest
   | StreamRequestIdr
   | NetworkRequestState
   | DeviceShutdown
@@ -2391,6 +2437,7 @@ export type AgentToRelay =
   | UiKeyboardResponse
   | CaptureTouched
   | CaptureLanded
+  | AgentHelpersResponse
 
 // ── stream socket → relay ────────────────────────────────────────────────────
 

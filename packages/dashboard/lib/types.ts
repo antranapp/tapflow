@@ -7,13 +7,13 @@ import type { VideoSummary } from './runVideo'
 import type {
   AgentResources, AndroidButton, ChromeButton, ChromeData, ChromeRect,
   AndroidChrome, BrowserInbound, ChromePayload, DeviceDetails, DevicePosture, DeviceSummary,
-  PosturesPayload, RunResetReport, ServiceTier, SessionInfo,
+  PosturesPayload, RunResetReport, ServiceTier, SessionInfo, AgentHelperState,
 } from '@tapflowio/protocol'
 
 export type {
   AgentResources, AndroidButton, ChromeButton, ChromeData, ChromeRect,
   AndroidChrome, BrowserInbound, ChromePayload, DeviceDetails, DeviceSummary, SessionInfo,
-  DevicePosture, PosturesPayload, ServiceTier,
+  DevicePosture, PosturesPayload, ServiceTier, AgentHelperState,
 }
 
 export interface Comment {

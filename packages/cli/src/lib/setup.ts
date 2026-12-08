@@ -9,6 +9,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { confirm, text, isCancel } from '@clack/prompts'
 import { requestAudioPermission, isAudioSupported } from '@tapflowio/ios-agent'
+import { shouldPrimeAudio } from './audio-priming.js'
 import { resolveAdb, type DoctorCheck } from './doctor.js'
 import { step } from './print.js'
 import { terminalApprovalDeps } from './approval-prompt.js'
@@ -337,6 +338,10 @@ async function setUpNetFilter(): Promise<SetupStepResult> {
 async function checkAndFixAudioPermission(): Promise<SetupStepResult> {
   if (!isAudioSupported()) {
     return { label: 'Audio output', ok: true, warn: true, detail: 'Requires macOS 14.2+ — iOS audio output unavailable on this host.' }
+  }
+  // The iOS audio tap turned off on this Mac (saved by an admin, or forced by the environment): no helper, no prompt.
+  if (!shouldPrimeAudio(['ios'], { supported: () => true })) {
+    return { label: 'Audio output', ok: true, warn: true, detail: 'The iOS audio tap helper is turned off for this account, so no audio permission is asked for.' }
   }
   if (!isInteractive()) {
     return { label: 'Audio permission', ok: true, warn: true, detail: '`tapflow agent start` will prompt for the audio-capture permission.' }

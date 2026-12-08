@@ -1625,6 +1625,64 @@ Query:
 
 샘플은 오래된 순서로 나열합니다. 각 샘플은 에이전트가 1분 동안 보고한 값의 평균입니다. 샘플은 30일 동안 보관합니다. `range`가 네 값 중 하나가 아니면 `1h`로 취급합니다.
 
+### `GET /api/v1/agents/helpers`
+
+Admin이 [선택 호스트 헬퍼](/ko/reference/configuration#optional-host-helpers)를 바꿀 수 있는 연결된 플랫폼 에이전트 목록을 반환합니다. 기기가 없는 에이전트도 포함됩니다. 각 항목의 `agentKey`와 `platform`을 아래 두 경로에 사용합니다.
+
+**인증:** 쿠키 · **역할:** Admin
+
+**응답 `200`**
+
+```json
+{ "agents": [{ "agentKey": "a1b2c3", "agentName": "studio-mac", "platform": "android" }] }
+```
+
+### `GET /api/v1/agents/:agentKey/:platform/helpers` {#agent-helpers}
+
+플랫폼 에이전트 하나의 [선택 호스트 헬퍼](/ko/reference/configuration#optional-host-helpers)를 그 에이전트가 보고한 대로 반환합니다. `agentKey`와 `platform`은 `GET /api/v1/agents/helpers`에서 얻습니다.
+
+**인증:** 쿠키 · **역할:** Admin
+
+**응답 `200`**
+
+```json
+{
+  "scope": { "platform": "ios", "account": "qa" },
+  "helpers": [
+    {
+      "id": "ios-network-hook",
+      "label": "iOS network library (DYLD_INSERT_LIBRARIES)",
+      "affects": "Network on/off for iOS simulators, ...",
+      "saved": false,
+      "running": true,
+      "runningSource": "default"
+    }
+  ]
+}
+```
+
+`saved`는 에이전트가 다음에 시작할 때 읽는 값이고 `running`은 지금 실행 중인 값입니다. `runningSource`는 `default`, `saved`, `host-override`(`TAPFLOW_DISABLE_HELPERS` 또는 `TAPFLOW_AUDIO=off`), `unreadable`(설정 파일이 있지만 읽을 수 없어 모든 헬퍼가 꺼짐) 중 하나입니다. `account`는 에이전트가 사용하는 설정 파일이 속한 macOS 계정입니다.
+
+| 상태 | 조건 |
+|--------|------|
+| `404` | 해당 키와 플랫폼의 에이전트가 연결되어 있지 않습니다. |
+| `409` | 에이전트의 연결이 끊기는 중이거나 헬퍼 설정이 없는 릴리스의 에이전트입니다. |
+| `502` | 에이전트가 응답하기 전에 연결이 끊겼습니다. |
+| `504` | 에이전트가 10초 안에 응답하지 않았습니다. |
+
+### `PUT /api/v1/agents/:agentKey/:platform/helpers`
+
+해당 에이전트가 다음에 시작할 때 적용할 헬퍼 값을 저장합니다. 응답은 `GET`과 같고 `saved`에 새 값이 들어 있습니다.
+
+**인증:** 쿠키 · **역할:** Admin
+
+```
+Body (JSON):
+  helpers  object  필수  헬퍼 ID별로 true(켜기) 또는 false(끄기). 지정하지 않은 ID는 저장된 값을 유지
+```
+
+본문이 불리언 값의 객체가 아니면 `400`을 반환합니다. 에이전트가 사용하지 않는 ID(Android에서는 `audio-tap`만 사용)를 보내면 에이전트의 `error`와 함께 `422`를 반환하고 아무것도 저장하지 않습니다. 나머지 상태는 `GET`과 같습니다.
+
 ## 기기 설정 {#device-settings}
 
 QA 세션의 기기 목록에 적용하는 설정입니다. 설정은 릴레이에 저장하며 Mac의 기기는 변경하지 않습니다. 기기는 `agent`와 `deviceId`로 지정합니다. `agent`는 기기 목록의 `agentKey`입니다. 대시보드의 `agents:listed` 메시지와 MCP 서버의 `list_devices` 반환값에서 확인할 수 있습니다. `deviceId`는 기기의 `id`로 iOS에서는 UDID, Android에서는 `avd:<AVD name>`입니다. [기기 목록 정리](/ko/testing/qa-session#organize-devices)를 참고하세요.

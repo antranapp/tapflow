@@ -65,7 +65,44 @@ export interface SimulatorNetworkOptions {
    *  answer over XPC that still holds the previous rule for the provider to catch up. Same reason as the interval
    *  above: proving that a file which never catches up is refused should not cost three seconds. */
   filterConfirmDeadlineMs?: number
+  /**
+   * Whether this agent may inject the library at all (helper `ios-network-hook`, read once when the agent starts).
+   * Off: nothing here sets `DYLD_INSERT_LIBRARIES`, a boot removes what an earlier agent set (`reconcileDisabled`), and
+   * the control refuses. Default on.
+   */
+  injection?: boolean
+  /** The installed filter host's `CFBundleVersion`, or null when it cannot be read. Read-only; injectable for tests.
+   *  Default: the `Info.plist` of the app bundle holding `filterHostBinary`. */
+  filterHostVersion?: () => Promise<string | null>
 }
+
+/** What the simulator's launchd is left holding for the injected library, all removed when injection is off. */
+export const INJECTION_ENV_NAMES = ['DYLD_INSERT_LIBRARIES', 'TAPFLOW_TARGET_BUNDLE', 'TAPFLOW_OBSERVE_BUNDLE'] as const
+
+/**
+ * What became of a filter rule naming the simulator, with the library off. Separate from the library's own removal,
+ * because the two fail differently: a rule left behind blocks the device's traffic, the library left behind is what
+ * the host forbids.
+ * - `none`: no running filter names it (none running, or its rule does not). A rule a stopped filter still holds is
+ *   left as it is, since it drops nothing until something turns the filter on.
+ * - `removed`: a running filter named it, and its published rule no longer does.
+ * - `failed`: a running filter names it and it could not be removed, or the removal could not be confirmed.
+ */
+export type RuleCleanup = { kind: 'none' } | { kind: 'removed' } | { kind: 'failed'; message: string }
+
+/** The result of removing the injection from one simulator. `verified` only when `DYLD_INSERT_LIBRARIES` was read
+ *  back empty; `failures` names every step that threw, the ones after it still having run; `rule` is the filter's. */
+export interface InjectionRemoval { verified: boolean; failures: string[]; rule: RuleCleanup }
+
+/**
+ * The first filter host build that takes `--remove` as a delta and refuses words it does not know (8b59e007). An
+ * older host reads `--remove` as "replace the rule" (every device's) and **any** run of it, `--confirm` included,
+ * switches the filter on; so with the library off, nothing older is ever run. Bundle versions are build timestamps.
+ */
+export const MIN_DELTA_FILTER_HOST_VERSION = 1787736914
+
+export const NETWORK_HELPER_OFF_MESSAGE =
+  'Network on/off is turned off on this agent: an admin disabled the iOS network library (ios-network-hook).'
 
 const DEFAULT_HOST_BINARY = '/Applications/TapflowNetFilter.app/Contents/MacOS/TapflowNetFilter'
 
@@ -251,6 +288,9 @@ type FilterVerdict = 'unavailable' | 'lost'
 interface SimctlForNetwork {
   setStatusBarOffline(udid: string, offline: boolean): Promise<void>
   setSimulatorEnv(udid: string, name: string, value: string): Promise<void>
+  unsetSimulatorEnv(udid: string, name: string): Promise<void>
+  /** The value, or null when the simulator's launchd holds none. Throws when it could not be read. */
+  getSimulatorEnv(udid: string, name: string): Promise<string | null>
 }
 
 export class SimulatorNetwork {
@@ -351,7 +391,13 @@ export class SimulatorNetwork {
     this.confirmDeadlineMs = opts.filterConfirmDeadlineMs ?? FILTER_FILE_CONFIRM_DEADLINE_MS
     this.enforcementLost = opts.onEnforcementLost ?? (() => { /* nobody listening */ })
     this.livenessIntervalMs = opts.livenessIntervalMs ?? LIVENESS_INTERVAL_MS
+    this.injection = opts.injection ?? true
+    this.hostVersion = opts.filterHostVersion
   }
+
+  /** Whether this agent injects the library (its running helper policy). */
+  readonly injection: boolean
+  private readonly hostVersion?: () => Promise<string | null>
 
   /**
    * Put the injection in place for a device that has just booted.
@@ -366,7 +412,53 @@ export class SimulatorNetwork {
    * which is its designed default.
    */
   async arm(udid: string): Promise<void> {
+    if (!this.injection) {
+      const removal = await this.reconcileDisabled(udid)
+      if (!removal.verified) throw new Error(`could not confirm the network library was removed (${removal.failures.join('; ') || 'still set'})`)
+      return
+    }
     return this.serialize(() => this.armLocked(udid))
+  }
+
+  /**
+   * Take the injection off a simulator, for an agent whose policy forbids it: the one path for a boot and for
+   * picking up simulators already running when the agent starts, held in this class's queue so it cannot interleave
+   * with a rule write or another boot's arm.
+   *
+   * **Every step is attempted, and the library's variable whatever the others did.** A host that forbids the library
+   * cares about that one above all, so a filter host that fails, an observer directory that will not go, or another
+   * variable that will not unset must not stop it. Then it is read back: only an empty read is `verified`, and the
+   * caller keeps the device out of use otherwise.
+   *
+   * **What this cannot do**: a process the simulator already started with the library keeps it until it exits. This
+   * removes it for every process started afterwards.
+   */
+  async reconcileDisabled(udid: string, observerCleanup?: () => Promise<void>): Promise<InjectionRemoval> {
+    return this.serialize(async () => {
+      const failures: string[] = []
+      const step = async (name: string, work: () => Promise<unknown> | unknown): Promise<void> => {
+        try { await work() } catch (e) { failures.push(`${name}: ${e instanceof Error ? e.message : String(e)}`) }
+      }
+      this.offline.delete(udid)
+      this.armed.delete(udid)
+      this.filterVerdict.delete(udid)
+      this.offlineSince.delete(udid)
+      this.dropsReported.delete(udid)
+      this.launchedAt.delete(udid)
+      this.launchedPid.delete(udid)
+      this.forgetTarget(udid)
+      await step('condition', () => this.setCondition(udid, false))
+      await step('verdict', () => rmSync(this.verdictPath(udid), { force: true }))
+      // A rule an earlier agent left would cut the device's traffic while nothing here can report it.
+      const rule = await this.removeStaleRule(udid).catch((e: unknown): RuleCleanup => ({ kind: 'failed', message: (e as Error).message }))
+      if (observerCleanup) await step('app observer', observerCleanup)
+      for (const name of INJECTION_ENV_NAMES) await step(`unset ${name}`, () => this.simctl.unsetSimulatorEnv(udid, name))
+      let verified = false
+      await step('verify', async () => { verified = (await this.simctl.getSimulatorEnv(udid, 'DYLD_INSERT_LIBRARIES')) === null })
+      if (!verified && !failures.some((f) => f.startsWith('verify'))) failures.push('verify: DYLD_INSERT_LIBRARIES is still set')
+      this.updateLiveness()
+      return { verified, failures, rule }
+    })
   }
 
   private async armLocked(udid: string): Promise<void> {
@@ -435,6 +527,8 @@ export class SimulatorNetwork {
    * right reading of that.
    */
   async target(udid: string, bundleId: string): Promise<void> {
+    // Off: the variable names a target for a library that is not delivered, so it is not written at all.
+    if (!this.injection) return
     this.targetBundle.set(udid, bundleId)
     this.launchIssuedAt.set(udid, Date.now())
     await this.simctl.setSimulatorEnv(udid, 'TAPFLOW_TARGET_BUNDLE', bundleId)
@@ -500,6 +594,8 @@ export class SimulatorNetwork {
    * is true.
    */
   async setOffline(udid: string, offline: boolean): Promise<NetworkStatePayload> {
+    // Layers 1 and 3 without layer 2 tell a tester the app is offline while it is never told: refused, not degraded.
+    if (!this.injection) throw new Error(NETWORK_HELPER_OFF_MESSAGE)
     return this.serialize(() => this.setOfflineLocked(udid, offline))
   }
 
@@ -724,6 +820,55 @@ export class SimulatorNetwork {
     return await this.readConfirmation(udid, wanted, since, deadline)
   }
 
+  /**
+   * Policy off: take `udid` out of the filter's rule, **without ever running the host to look**.
+   *
+   * The look is the provider's state file, which only a running provider publishes: a fresh one means the filter is
+   * on and enforcing what it lists. `--confirm` is not used here, because a host from before it existed reads any
+   * word it does not know as a rule write, and every rule write switches the filter on.
+   *
+   * The write happens only when that running filter names the device, and only through a host new enough to take
+   * the delta (`MIN_DELTA_FILTER_HOST_VERSION`), read from its `Info.plist`. Every host write sets the filter enabled
+   * and none can leave that setting alone, so this is the one case it may run: the filter is already on. An operator
+   * who switches it off between the read and the write gets it back on; that window is the write's duration. The
+   * removal is then confirmed from the state file within the confirmation deadline.
+   */
+  private async removeStaleRule(udid: string): Promise<RuleCleanup> {
+    const file = this.freshFilterState()
+    if (!file?.rule.includes(udid)) return { kind: 'none' }
+    const version = await this.readHostVersion().catch(() => null)
+    if (version === null || !(Number(version) >= MIN_DELTA_FILTER_HOST_VERSION)) {
+      return { kind: 'failed', message: `the running network filter still blocks this simulator, and the installed filter host (${version ?? 'version unknown'}) is too old to remove one device safely; update tapflow on this Mac or run \`tapflow migrate net-filter\`` }
+    }
+    if (!await this.runFilterHost({ remove: [udid] })) {
+      return { kind: 'failed', message: 'the running network filter still blocks this simulator: removing its rule failed' }
+    }
+    // Only a rule without the device answers (`since` that no pulse passes): a pulse published before the provider
+    // applied the write still names it, and is waited past rather than believed, up to the confirmation deadline.
+    const seen = await this.readConfirmation(udid, false, Number.POSITIVE_INFINITY)
+    if (!seen) {
+      return { kind: 'failed', message: 'the running network filter may still block this simulator: its rule was not confirmed removed' }
+    }
+    return { kind: 'removed' }
+  }
+
+  /** The provider's state file if it is fresh (published within three pulses, and not from the future). */
+  private freshFilterState(): FilterStateFile | undefined {
+    const file = this.readFilterState()
+    const now = Math.floor(Date.now() / 1000)
+    return file && file.at <= now && now - file.at <= 3 * Math.max(file.pulseSeconds, 1) ? file : undefined
+  }
+
+  private async readHostVersion(): Promise<string | null> {
+    if (this.hostVersion) return this.hostVersion()
+    // `<App>.app/Contents/MacOS/<binary>` → `<App>.app/Contents/Info.plist`. A path that is not inside a bundle reads
+    // as unknown, which is too old.
+    const plist = join(dirname(dirname(this.hostBinary)), 'Info.plist')
+    if (!existsSync(plist)) return null
+    const { stdout } = await execFileAsync('/usr/bin/plutil', ['-extract', 'CFBundleVersion', 'raw', '-o', '-', plist], { timeout: FILTER_CONFIRM_TIMEOUT_MS })
+    return stdout.trim() || null
+  }
+
   /** The XPC channel. Its own failures are all the same answer, so none of them are distinguished. */
   private async askProvider(): Promise<{ enforcing: boolean; rule: string[]; pid: number; from: 'xpc' } | undefined> {
     if (!existsSync(this.hostBinary)) return undefined
@@ -891,7 +1036,11 @@ export class SimulatorNetwork {
     // false and the write was skipped — leaving the udid named in the rule for the rest of the Mac's
     // uptime, which is the exact outcome this method's doc block says it exists to prevent.
     this.offline.delete(udid)
-    await this.runFilterHost({ remove: [udid] })
+    if (this.injection) await this.runFilterHost({ remove: [udid] })
+    else {
+      const rule = await this.removeStaleRule(udid).catch((e: unknown): RuleCleanup => ({ kind: 'failed', message: (e as Error).message }))
+      if (rule.kind === 'failed') console.warn(`[network] ${udid}: ${rule.message}`)
+    }
     this.setCondition(udid, false)
     // **The status bar is part of what has to come back.** It was set by `setOffline` and had no
     // other caller, so a device retired while offline kept showing no service for as long as it

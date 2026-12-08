@@ -9,7 +9,7 @@ import { avdRotationLockMemory, formFactorOf, osVersionOf, type RotationLockMemo
 import type {
   AgentControlOutbound, AgentDevicesApplied, DeviceReport, ClipboardReplyBody, OpenUrlReplyBody,
   AppInstallReplyBody, AppLaunchReplyBody, AppLaunchToAgent, AppLogsUnwatch, AppLogsWatch, LaunchOptions, AppClearStateReplyBody, DeviceKeyboardSetReplyBody, DeviceRunResetReplyBody, DevicePosture, ReachResult, ReachTarget, FormFactor, RunResetReport, RunResetRequest, RelayAgentFeature,
-  InputPinchStart, InputTouchStart, PointSpace,
+  InputPinchStart, InputTouchStart, PointSpace, AgentHelpersRequest,
 } from '@tapflowio/protocol'
 import { appliedKeys, compactLaunchOptions, launchOptionsProblem } from '@tapflowio/protocol/launch'
 import fs from 'fs'
@@ -50,6 +50,8 @@ import {
   RUN_RESET_BUDGET_MS,
   type RunResetStep,
   DeviceListWatcher,
+  HelperPolicy,
+  AUDIO_TAP_HELPER,
 } from '@tapflowio/agent-core/utils'
 import { execFile } from 'child_process'
 import { AdbWrapper, DumpNoXmlError } from './AdbWrapper.js'
@@ -90,7 +92,11 @@ const APP_LOG_PID_RETRY_INTERVAL_MS = 250
 const AGENT_CAPABILITIES: AgentCapability[] = [
   'attach-running', 'clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'touch-cancel',
   'field-value', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe',
+  'helper-policy',
 ]
+
+/** The host helpers this agent enforces. Android has no injected library; the audio tap is the shared helper binary. */
+export const ANDROID_HELPERS = [AUDIO_TAP_HELPER] as const
 
 // Parse H.264 SPS NAL unit to extract frame dimensions.
 // scrcpy sends a new SPS (inside an IDR keyframe) whenever the capture size changes —
@@ -442,6 +448,9 @@ export interface AndroidAgentOptions {
   /** Which AVDs have had their rotation lock freed once. Beside each AVD by default (`avdRotationLockMemory`);
    *  never the real AVD directories under vitest. */
   rotationLockMemory?: RotationLockMemory
+  /** Which optional host helpers this agent may start, read once at start. Under vitest the default reads a file that
+   *  does not exist (every helper on), never the developer's `~/.tapflow`. */
+  helperPolicy?: HelperPolicy
 }
 
 /** One `pm clear` or clipboard write of a run reset. */
@@ -553,6 +562,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
   // Holds a macOS power assertion while connected so the host doesn't idle-throttle the
   // emulator (its software H.264 encoder starves badly when the Mac idles). No-op off macOS.
   private readonly sleepBlocker: SleepBlocker
+  private readonly helperPolicy: HelperPolicy
   /** Host-mute helpers being stopped, by qemu pid. A re-boot of the same emulator keeps its qemu pid, and
    *  `pkill` matches by it, so a new mute must wait for the old stop or the stop would kill it. */
   private readonly pendingMuteStops = new Map<number, Promise<void>>()
@@ -613,6 +623,11 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     this.reconnectDelays = options.reconnectDelays ?? [1000, 2000, 4000, 8000, 16000, 30000]
     // No-op under vitest so the suite never spawns real `caffeinate` processes.
     this.sleepBlocker = options.sleepBlocker ?? (process.env.VITEST ? { acquire() {}, release() {} } : createSleepBlocker())
+    this.helperPolicy = options.helperPolicy ?? new HelperPolicy({
+      platform: 'android',
+      helpers: ANDROID_HELPERS,
+      ...(process.env.VITEST ? { path: path.join(tmpdir(), 'tapflow-no-helper-policy', 'helpers-android.json') } : {}),
+    })
   }
 
   /**
@@ -695,6 +710,13 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
               if (m.type === 'agent:devices-applied') {
                 const applied = m as AgentDevicesApplied
                 this.applyDevices(applied.added ?? [], applied.removed ?? [])
+                return
+              }
+              // Sessionless too: it is about this agent's helper policy, not a device.
+              if (m.type === 'agent:helpers:request') {
+                const req = m as AgentHelpersRequest
+                if (typeof req.requestId !== 'string' || req.requestId === '') return
+                void this.helperPolicy.handleRequest(req).then((reply) => { this.sendOn(ws, reply) })
                 return
               }
               // Every type `handleRelayMessage` dispatches is session-scoped, and the relay resolves the
@@ -2107,7 +2129,12 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
   // host-output-only mute). On macOS 14.2+ we hold a mute-only Core Audio process tap on the
   // emulator's qemu pid so its host output is silenced while gRPC keeps capturing for the browser —
   // matching iOS's muteBehavior=.muted. Below 14.2 / non-macOS: no-op (fall back to the Mac's volume).
+  //
+  // The mute runs the shared audio tap helper, so an admin who turned `audio-tap` off gets no helper process here either.
+  // The browser's audio is the emulator's own gRPC stream and does not depend on it; the emulator then also plays on
+  // this Mac's output, as it did before #341.
   private async startHostMute(state: DeviceState): Promise<void> {
+    if (!this.helperPolicy.isEnabled(AUDIO_TAP_HELPER)) return // a leftover is stopped at adoption: `stopOrphanMute`
     if (!isAudioSupported()) return
     if (state.audioMuteQemuPid != null) return // already muting this session (e.g. a stream restart)
     const avdName = state.deviceId.replace(/^avd:/, '')
@@ -2135,10 +2162,32 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     const pid = state.audioMuteQemuPid
     if (pid == null) return
     state.audioMuteQemuPid = null
-    const stop = new Promise<void>((resolve) => {
-      execFile('pkill', ['-f', `audiotap-helper.*--mute-only ${pid}$`], () => resolve()) // non-zero: already gone
-    }).finally(() => { if (this.pendingMuteStops.get(pid) === stop) this.pendingMuteStops.delete(pid) })
+    this.stopMuteFor(pid)
+  }
+
+  /**
+   * The audio tap off, and an emulator this boot found already running: an agent that ran before this one, with the
+   * helper on, may have died holding a mute on it. Only that exact process is stopped (tapflow's mute-only helper for
+   * this qemu). Here, at adoption and before any backend is chosen, because the mute's own start is reached only by a
+   * gRPC stream with audio on, so a scrcpy session or `TAPFLOW_AUDIO=off` would otherwise keep the Mac muted.
+   */
+  private stopOrphanMute(avdName: string): void {
+    if (this.helperPolicy.isEnabled(AUDIO_TAP_HELPER)) return
+    const qemuPid = findEmulatorPid(avdName)
+    if (qemuPid) this.stopMuteFor(qemuPid)
+  }
+
+  /** Stop tapflow's mute-only helper for one qemu pid, matched by its exact arguments. */
+  private stopMuteFor(pid: number): void {
+    const stop = this.killMuteHelper(pid)
+      .finally(() => { if (this.pendingMuteStops.get(pid) === stop) this.pendingMuteStops.delete(pid) })
     this.pendingMuteStops.set(pid, stop)
+  }
+
+  private killMuteHelper(pid: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      execFile('pkill', ['-f', `audiotap-helper.*--mute-only ${pid}$`], () => resolve()) // non-zero: already gone
+    })
   }
 
   // Forward raw-PCM audio frames to the relay on the shared stream socket. Uses the yielding sender,
@@ -2524,6 +2573,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
           if (grpcPort !== undefined) this.pendingGrpcPorts.delete(grpcPort)
         }
       }
+      if (!launched) this.stopOrphanMute(avdName)
 
       const refreshed = await this.adb.listDevices()
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }

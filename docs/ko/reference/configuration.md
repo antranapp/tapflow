@@ -156,7 +156,29 @@ Compose 파일이나 릴레이 자체 `.env`에서 변수를 전달하는 방법
 | `TAPFLOW_ANDROID_BACKEND` | 기기별로 다름 | `grpc` 또는 `scrcpy`(대체 경로)입니다. 설정하지 않으면 에뮬레이터는 gRPC를 사용합니다. |
 | `TAPFLOW_ANDROID_GRPC_PORT` | `8554` | tapflow가 부팅하는 에뮬레이터의 gRPC 포트로 처음 시도하는 포트입니다. 이 포트부터 2씩 증가시키며 처음으로 비어 있는 포트를 사용합니다. |
 | `TAPFLOW_AUDIO` | 켜짐 | `off`로 설정하면 기기 오디오 스트리밍을 끕니다. [오디오](/ko/testing/audio)를 참고하세요. |
+| `TAPFLOW_DISABLE_HELPERS` | 비어 있음 | Admin이 저장한 값과 관계없이 이 에이전트가 끈 채로 실행할 헬퍼 ID(`ios-network-hook`, `audio-tap`)를 쉼표로 구분해 지정합니다. [선택 호스트 헬퍼](#optional-host-helpers)를 참고하세요. |
 | `TAPFLOW_ALLOW_DISPLAY_SLEEP` | 비어 있음 | `1`처럼 비어 있지 않은 값을 지정하면 에이전트가 실행되는 동안 기기를 실행하는 Mac의 디스플레이가 잠자기에 들어갈 수 있습니다. 시스템 잠자기는 계속 방지합니다. [에이전트 설정](/ko/operate/agents#host-display-and-sleep)을 참고하세요. |
+
+## 선택 호스트 헬퍼(에이전트) {#optional-host-helpers}
+
+에이전트의 두 기능은 Mac에서 별도 코드를 실행합니다. 보안 정책상 둘 중 하나를 허용하지 않는 Mac에서는 해당 헬퍼를 끄고 에이전트를 실행할 수 있습니다.
+
+| 헬퍼 ID | 설명 | 끄면 동작하지 않는 기능 |
+|-----------|------------|------------------------------------|
+| `ios-network-hook` | iOS 에이전트가 `DYLD_INSERT_LIBRARIES`로 모든 시뮬레이터 프로세스에 로드하는 네트워크 라이브러리 | iOS 시뮬레이터의 네트워크 켜기/끄기, Flow Capture의 필드 값·소프트 키보드 위치·앱 내 터치 보고. 영상, 터치, 입력, 설치, 실행은 그대로 동작합니다. |
+| `audio-tap` | 에이전트가 여는 `audiotap-helper.app` | iOS: 브라우저로 전달되는 시뮬레이터 오디오. Android: 이 Mac에서 에뮬레이터 소리 끄기. 에뮬레이터 오디오는 브라우저로 계속 전달되고 Mac에서도 재생됩니다. |
+
+Admin은 **Mac Resources → Optional helpers**에서 플랫폼 에이전트별로 각 헬퍼를 켜거나 끕니다. 설정은 해당 에이전트가 자신이 실행되는 macOS 계정의 `~/.tapflow/helpers-ios.json` 또는 `~/.tapflow/helpers-android.json`에 저장하며, 그 에이전트가 다음에 시작할 때 적용됩니다. 페이지에는 저장된 값과 에이전트가 현재 실행 중인 값이 함께 표시되고, 다시 시작해야 할 에이전트가 안내됩니다.
+
+저장된 값과 관계없이 특정 Mac에서 헬퍼를 강제로 끄려면 쉼표로 구분한 목록을 지정해 에이전트를 시작합니다.
+
+```bash
+TAPFLOW_DISABLE_HELPERS=ios-network-hook,audio-tap tapflow agent start
+```
+
+`TAPFLOW_AUDIO=off`는 기존 동작을 그대로 유지하며 `audio-tap`을 끈 것으로도 처리됩니다. 파일과 변수가 모두 없으면 이전 버전처럼 두 헬퍼가 모두 켜집니다. 파일이 있지만 읽을 수 없으면 Admin이 다시 저장할 때까지 두 헬퍼가 모두 꺼집니다.
+
+`ios-network-hook`을 끄면 iOS 에이전트는 실행 중인 시뮬레이터와 부팅하는 시뮬레이터에서 라이브러리 변수를 제거하고 제거를 확인할 수 없으면 부팅을 거부합니다. 그 전에 시뮬레이터가 시작한 앱은 다시 실행될 때까지 라이브러리를 유지하므로 헬퍼를 끈 뒤에는 tapflow에서 시뮬레이터를 종료하고 다시 부팅하세요.
 
 ## Lean 모드(에이전트) {#lean-mode-에이전트}
 

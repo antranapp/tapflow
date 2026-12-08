@@ -7,7 +7,7 @@
 // the failure mode this whole package was built to remove.
 
 import type {
-  AgentDevices, AgentDevicesApplied, AgentRegister, AgentRegistered, AgentResourceReport, AgentToBrowser, AgentsList, AgentsListed,
+  AgentDevices, AgentDevicesApplied, AgentHelpersRequest, AgentHelpersResponse, AgentRegister, AgentRegistered, AgentResourceReport, AgentToBrowser, AgentsList, AgentsListed,
   AppClearState, AppClearStateDone, AppClearStateError, AppInstallDone, AppInstallError, AppInstallToAgent,
   AppInstallToRelay, AppLaunchDone, AppLaunchError, AppLaunchToAgent, AppLaunchToRelay,
   AppLog, AppLogRun, AppLogsUnwatch, AppLogsWatch, BrowserInbound,
@@ -133,6 +133,8 @@ export const errorWithFreeReason: RelayOutbound = { type: 'input:error', session
 // a guard you can forget one entry of is a guard with 57-of-58 coverage, and the gap is invisible.
 export const _AgentRegistered: AgentRegistered['type'] = 'agent:registered'
 export const _AgentDevicesApplied: AgentDevicesApplied['type'] = 'agent:devices-applied'
+export const _AgentHelpersRequest: AgentHelpersRequest['type'] = 'agent:helpers:request'
+export const _AgentHelpersResponse: AgentHelpersResponse['type'] = 'agent:helpers:response'
 export const _AgentsList: AgentsList['type'] = 'agents:list'
 export const _AgentsListed: AgentsListed['type'] = 'agents:listed'
 export const _AppClearState: AppClearState['type'] = 'app:clear-state'
