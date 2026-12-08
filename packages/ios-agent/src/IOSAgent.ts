@@ -1833,7 +1833,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     const current = keepWatch ? this.touchWatch.get(deviceId) : undefined
     const landings = observeTouches && !current && this.relayFeatures.includes('touch-landings') ? this.dispatchLog(deviceId) : null
     const watched: TouchWatch | null = !observeTouches ? null
-      : current ?? { since: Date.now(), starts: [], reports: [], ends: new Map(), landings, misses: 0 }
+      // `since` is compared with a report's `at`, which is on the touch clock: on another clock a test's frozen one dropped every report.
+      : current ?? { since: this.touchClock(), starts: [], reports: [], ends: new Map(), landings, misses: 0 }
     if (watched && watched !== current) this.replaceTouchWatch(deviceId, watched)
     else if (!watched) this.endTouchWatch(deviceId)
     void landings?.start()
