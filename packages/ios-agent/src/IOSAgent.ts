@@ -9,7 +9,7 @@ import type { BootAbandonReason, ClipboardErrorPayload, Device, DeviceAgent, Dev
 import type { RunResetStep } from '@tapflowio/agent-core/utils'
 import { createLogger, PlatformError, ValidationError, bootAbandonMessage, BOOT_NO_SESSION_STATE, SHUTDOWN_NO_SESSION_STATE, downloadBuild } from '@tapflowio/agent-core'
 import type {
-  AgentControlOutbound, AgentDevicesApplied, DeviceReport, InputErrorReason, ClipboardReplyBody, OpenUrlReplyBody,
+  AgentControlOutbound, AgentDevicesApplied, AgentHelpersRequest, DeviceReport, InputErrorReason, ClipboardReplyBody, OpenUrlReplyBody,
   AppInstallReplyBody, AppLaunchReplyBody, AppLaunchToAgent, AppLogsUnwatch, AppLogsWatch, LaunchOptions, AppClearStateReplyBody, DeviceKeyboardSetReplyBody, DeviceRunResetReplyBody, FormFactor, ServiceTier, RunResetReport, RunResetRequest, ReachResult, ReachTarget, RelayAgentFeature, TouchLanding,
 } from '@tapflowio/protocol'
 import { appliedKeys, compactLaunchOptions, launchOptionsProblem } from '@tapflowio/protocol/launch'
@@ -86,7 +86,14 @@ interface TouchWatch {
   /** Gestures in a row the log placed nothing for, once it had spoken. */
   misses: number
 }
-const AGENT_CAPABILITIES: AgentCapability[] = ['clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'launch-env', 'touch-cancel', 'field-value', 'keyboard-reset', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe']
+const AGENT_CAPABILITIES: AgentCapability[] = ['clipboard', 'full-reset', 'network-control', 'build-download', 'launch-options', 'launch-env', 'touch-cancel', 'field-value', 'keyboard-reset', 'keyboard-state', 'keyboard-set', 'run-reset', 'reach', 'app-logs', 'app-log-watch', 'capture-observe', 'helper-policy']
+
+/** What the injected library carries: the network control's layer 2 and the app observer's reads. Not announced by an
+ *  agent whose policy keeps the library off, so the relay and every client treat them as absent rather than failing. */
+const INJECTION_CAPABILITIES: ReadonlySet<AgentCapability> = new Set(['network-control', 'field-value', 'keyboard-state'])
+
+/** The helpers this platform's agent enforces, in the order an admin sees them. */
+export const IOS_HELPERS = [IOS_NETWORK_HOOK_HELPER, AUDIO_TAP_HELPER] as const
 
 // Human prose for each reason. Not in `@tapflowio/protocol`: that package's main entry must stay
 // runtime-free so it erases under `import type` and never reaches the dashboard bundle — a lookup
@@ -132,10 +139,13 @@ import {
   CODEC_AUDIO,
   sendAudioYieldingToVideo,
   DeviceListWatcher,
+  HelperPolicy,
+  IOS_NETWORK_HOOK_HELPER,
+  AUDIO_TAP_HELPER,
 } from '@tapflowio/agent-core/utils'
 import type { AudioFrame } from '@tapflowio/agent-core'
 import { SimctlWrapper, isDeviceMissingError, ClipboardTooLargeError, firstLine, launchFailureReason } from './SimctlWrapper.js'
-import { SimulatorNetwork } from './SimulatorNetwork.js'
+import { SimulatorNetwork, NETWORK_HELPER_OFF_MESSAGE, type InjectionRemoval } from './SimulatorNetwork.js'
 import { LeanStore } from './LeanStore.js'
 import { MANAGED_LABELS, labelsFor } from './serviceTiers.js'
 import {
@@ -203,6 +213,10 @@ export interface IOSAgentOptions {
   /** The three-layer network control (#607). Injectable so a test can point it somewhere harmless;
    *  defaults to one wired to this agent's simctl (and, under vitest, to nothing real). */
   network?: SimulatorNetwork
+  /** The optional host helpers this agent may use, read once at start. Defaults to the account's
+   *  `~/.tapflow/helpers-ios.json` (under vitest, a path that does not exist, so every helper is on). An injected
+   *  `network` must agree with it about `ios-network-hook`. */
+  helperPolicy?: HelperPolicy
   /** Lean mode (`agent.lean`): disable background services on each device this agent boots, and put
    *  them back when it shuts the device down. */
   lean?: boolean
@@ -525,6 +539,12 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   private _reconnectAttempt = 0
   private readonly lean: boolean
   private readonly leanStore: LeanStore
+  private readonly helperPolicy: HelperPolicy
+  /** The library may be injected (helper `ios-network-hook`), as read when this agent started. */
+  private readonly injectionOn: boolean
+  /** Policy off: the devices whose launchd was read back without the library since they last came up. A launch on any
+   *  other device is refused, so a warm simulator whose removal failed is not used through either launch path. */
+  private readonly injectionCleared = new Set<string>()
 
   constructor(options: IOSAgentOptions = {}, simctl?: SimctlWrapper) {
     // IOSAgent는 직접 export되므로 AgentRegistry.canRun() 가드를 우회해 인스턴스화될 수 있다.
@@ -561,9 +581,16 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     this.helperBootReadyMs = options.helperBootReadyMs ?? HELPER_BOOT_READY_MS
     this.touchReadyWaitMs = options.touchReadyWaitMs ?? TOUCH_READY_WAIT_MS
     this.leanStore = options.leanStore ?? new LeanStore(process.env.VITEST ? path.join(tmpdir(), 'tapflow-no-lean-store') : undefined, MANAGED_LABELS)
+    this.helperPolicy = options.helperPolicy ?? new HelperPolicy({
+      platform: 'ios',
+      helpers: IOS_HELPERS,
+      ...(process.env.VITEST ? { path: path.join(tmpdir(), 'tapflow-no-helper-policy', 'helpers-ios.json') } : {}),
+    })
+    this.injectionOn = this.helperPolicy.isEnabled(IOS_NETWORK_HOOK_HELPER)
+    if (!this.injectionOn) logger.info('iOS network library is turned off for this agent (ios-network-hook): network on/off and in-app reads are unavailable')
     this.network = options.network ?? new SimulatorNetwork(
       this.simctl,
-      process.env.VITEST ? { filterHostBinary: path.join(tmpdir(), 'tapflow-no-filter-host') } : {},
+      { injection: this.injectionOn, ...(process.env.VITEST ? { filterHostBinary: path.join(tmpdir(), 'tapflow-no-filter-host') } : {}) },
     )
     // **Wired here rather than in the constructor call above, and the difference is coverage.** An
     // injected `SimulatorNetwork` — which is what every test uses — would otherwise never carry the
@@ -628,6 +655,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     const allDevices = await this.simctl.listDevices(listTimeoutMs)
     this.revertLeftoverLean(allDevices)
     this.restoreLeftoverAccessibility(allDevices)
+    await this.removeLeftoverInjection(allDevices)
     // A `disconnect()` during this await or the one above does not cancel the connect. Every caller
     // today exits the process on the next line (the CLI's SIGINT handlers); one that keeps running
     // needs a generation check here before the socket is built.
@@ -650,7 +678,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
           platform: 'ios',
           // Lets a viewer tell a clipboard-capable agent from one that predates the
           // feature, instead of inferring it from silence. See agent-core AgentCapability.
-          capabilities: AGENT_CAPABILITIES,
+          capabilities: this.capabilities(),
           agentId: getMachineId(),
           agentName: os.hostname(),
           devices: offered,
@@ -689,6 +717,13 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
               if (m.type === 'agent:devices-applied') {
                 const applied = m as AgentDevicesApplied
                 this.applyDevices(applied.added ?? [], applied.removed ?? [])
+                return
+              }
+              // Sessionless too: it is about this agent's helper policy, not a device.
+              if (m.type === 'agent:helpers:request') {
+                const req = m as AgentHelpersRequest
+                if (typeof req.requestId !== 'string' || req.requestId === '') return
+                void this.helperPolicy.handleRequest(req).then((reply) => { this.sendOn(ws, reply) })
                 return
               }
               // Every type `handleRelayMessage` dispatches is session-scoped, and the relay resolves the
@@ -1290,6 +1325,8 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
    * not named is not observed, and its reads come back unknown.
    */
   private async observeApp(deviceId: string, bundleId: string): Promise<void> {
+    // Names the app for a library this agent does not deliver when the policy is off: nothing to write.
+    if (!this.injectionOn) return
     await this.simctl.setSimulatorEnv(deviceId, 'TAPFLOW_OBSERVE_BUNDLE', bundleId).catch((e: unknown) => {
       logger.warn('could not name the app to observe:', (e as Error).message)
     })
@@ -1464,14 +1501,28 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
       // environment at process start, so anything launched before this is unhooked for its whole life.
       // Best-effort: the network toggle is opt-in and a device that cannot be armed says so through
       // `network:state.available`, which is a better answer than a boot that fails for it.
-      await this.network.arm(deviceId).catch((e: unknown) => {
-        logger.warn('could not arm the network injection:', (e as Error).message)
-      })
-      // The app observer rides on the same injection: its directory, made private and emptied before any app runs,
-      // so nothing a previous boot left is read as this one's.
-      await this.appObserver.prepare(deviceId).catch((e: unknown) => {
-        logger.warn('could not prepare the app observer:', (e as Error).message)
-      })
+      if (this.injectionOn) {
+        await this.network.arm(deviceId).catch((e: unknown) => {
+          logger.warn('could not arm the network injection:', (e as Error).message)
+        })
+        // The app observer rides on the same injection: its directory, made private and emptied before any app runs,
+        // so nothing a previous boot left is read as this one's.
+        await this.appObserver.prepare(deviceId).catch((e: unknown) => {
+          logger.warn('could not prepare the app observer:', (e as Error).message)
+        })
+      } else {
+        // **Policy off: the library must not reach anything this boot starts.** A simulator an earlier agent armed keeps
+        // the variable for as long as it runs, so it is removed here, on every boot path, and read back. A device whose
+        // removal cannot be confirmed is not handed to anyone: the boot fails with the reason.
+        this.injectionCleared.delete(deviceId)
+        const removal = await this.network.reconcileDisabled(deviceId, () => this.appObserver.clear(deviceId))
+        if (removal.verified) this.injectionCleared.add(deviceId)
+        if (!removal.verified) {
+          throw new PlatformError(`${bootedDevice.name} cannot be used: tapflow could not confirm the iOS network library was removed from it (${removal.failures.join('; ')}). Reboot the simulator, or check the agent Mac.`)
+        }
+        if (removal.failures.length) logger.warn(`network library removed from ${deviceId}, with problems: ${removal.failures.join('; ')}`)
+        if (removal.rule.kind === 'failed') logger.warn(`${bootedDevice.name}: ${removal.rule.message}`)
+      }
       // A boot a shutdown or a newer boot replaced since the prepare must not turn anything on (correctness review).
       if (seq !== state.bootSeq) { this.abandonBoot(state, seq, sessionId, requestId); return }
       // App accessibility and touch reports, before any app launches (a running app keeps what it started with): on for
@@ -1676,7 +1727,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
    */
   private async reportTouch(sessionId: string, deviceId: string, requestId: string, start: { x: number; y: number; at: number; span?: { paired?: boolean } }): Promise<void> {
     const watch = this.touchWatch.get(deviceId)
-    if (!watch) return
+    if (!watch || !this.injectionOn) return
     const bundle = this.lastBundleIds.get(deviceId)
     const until = this.touchClock() + TOUCH_REPORT_WAIT_MS
     for (;;) {
@@ -1784,7 +1835,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     if (watched && watched !== current) this.replaceTouchWatch(deviceId, watched)
     else if (!watched) this.endTouchWatch(deviceId)
     void landings?.start()
-    await this.appObserver.watchTouches(deviceId, observeTouches).catch((e: unknown) => {
+    // The app's own touch reports come from the injected library: with it off the flag is never written, and the
+    // dispatch-log landings above, which inject nothing, are what a capture gets.
+    await this.appObserver.watchTouches(deviceId, observeTouches && this.injectionOn).catch((e: unknown) => {
       logger.warn('could not set the app observer\'s touch reports:', (e as Error).message)
     })
     // A teardown inside that write ran its stop first, and the late flag would leave the app reporting with nobody to
@@ -1933,6 +1986,35 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
    * App accessibility a recorded boot left on, for a device running now: the agent that marked it died before its
    * shutdown or the next boot. A shut-down device keeps its marker until it next boots.
    */
+  /** What this agent announces: everything it implements, less what the injected library carries when its policy
+   *  keeps the library off. Decided at start, as the policy is. */
+  private capabilities(): AgentCapability[] {
+    return this.injectionOn ? AGENT_CAPABILITIES : AGENT_CAPABILITIES.filter((c) => !INJECTION_CAPABILITIES.has(c))
+  }
+
+  /**
+   * Policy off: take the library off every simulator already running when this agent starts, before it registers.
+   * An earlier agent with the policy on left `DYLD_INSERT_LIBRARIES` in each one it booted, and the variable lasts as long
+   * as the simulator does, so an app opened from its home screen would load the library before this agent's next boot of
+   * that device. Every booted simulator, not only the ones `--device` exposes: the host forbids the library, not a
+   * device. A device whose removal cannot be confirmed is tried again, and refused, at its boot. Processes already
+   * running keep what they loaded.
+   */
+  private async removeLeftoverInjection(devices: Device[]): Promise<void> {
+    if (this.injectionOn) return
+    for (const d of devices) {
+      if (d.status !== 'booted') continue
+      const removal = await this.network.reconcileDisabled(d.id, () => this.appObserver.clear(d.id))
+        .catch((e: unknown): InjectionRemoval => ({ verified: false, failures: [(e as Error).message], rule: { kind: 'none' } }))
+      if (removal.verified) this.injectionCleared.add(d.id)
+      else this.injectionCleared.delete(d.id)
+      if (!removal.verified) logger.warn(`could not confirm the iOS network library was removed from ${d.name}: ${removal.failures.join('; ')} — its next boot through tapflow will be refused until it is`)
+      // Reported on its own, verified or not: the library can be gone while a running filter still drops the
+      // device's traffic, and that device stays usable, so this line is the only explanation a tester gets.
+      if (removal.rule.kind === 'failed') logger.warn(`${d.name}: ${removal.rule.message}`)
+    }
+  }
+
   private restoreLeftoverAccessibility(devices: Device[]): void {
     const running = new Set(devices.filter((d) => d.status === 'booted').map((d) => d.id))
     // Touch reports an agent that died left on: the app would keep writing them with nobody to sweep them.
@@ -1971,6 +2053,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     }
 
     this.bumpBootSeq(state, 'shut-down')
+    this.injectionCleared.delete(deviceId)
     this.stopAppLogStream(state)
     this.stopAppLogWatcher(state)
     // **Said here as well as in `cleanupDeviceState`, because this path does not go through it.**
@@ -2753,6 +2836,11 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
           respond({ type: 'app:launch-error', message: 'No booted device' })
           break
         }
+        const blocked = this.injectionBlock(launchState.deviceId)
+        if (blocked) {
+          respond({ type: 'app:launch-error', message: blocked })
+          break
+        }
         // Checked again here rather than trusted: the relay checks with the same function, but an agent is the last
         // door before a command line, and a relay of another version may check less.
         const problem = launchOptionsProblem({ arguments: args, env })
@@ -3158,6 +3246,12 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
           respond({ type: 'open-url:error', message: 'no booted device' })
           break
         }
+        // A URL launches whatever app handles it, so it is held to the same clearance as `app:launch`.
+        const urlBlocked = this.injectionBlock(state.deviceId)
+        if (urlBlocked) {
+          respond({ type: 'open-url:error', message: urlBlocked })
+          break
+        }
         this.simctl.openUrl(state.deviceId, url)
           .then(() => respond({ type: 'open-url:done' }))
           .catch((e: unknown) => {
@@ -3233,13 +3327,19 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
           })
           break
         }
+        if (!this.injectionOn) {
+          this.sendMsg({ type: 'network:error', sessionId: msg.sessionId, requestId, message: NETWORK_HELPER_OFF_MESSAGE })
+          break
+        }
         void this.handleNetworkSet(msg.sessionId, offline, requestId)
         break
       }
       // The relay asks on a viewer's re-join (#614). Uncorrelated both ways: the reply is a report and
       // nothing is waiting on it, so a session with no booted device answers nothing at all.
       case 'network:request-state':
-        void this.reportNetworkState(msg.sessionId)
+        // A report, not an answer: with the library off there is no control to describe, and saying nothing is what an
+        // agent without `network-control` has always done.
+        if (this.injectionOn) void this.reportNetworkState(msg.sessionId)
         break
       case 'clipboard:read': {
         // `requestId: string`, matching the screenshot and ui:tree casts a few cases below — clipboard was
@@ -3443,7 +3543,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         const { requestId, sessionId } = msg
         if (!sessionId || !requestId) break
         const state = this.deviceStates.get(sessionId)
-        if (!state) { this.sendMsg({ type: 'ui:field:response', sessionId, requestId, field: null, reason: 'failed' }); break }
+        // Library off: nothing in the app can answer, so the observer is not asked (the relay asks only an agent that
+        // names `field-value`; this covers a relay that asks anyway).
+        if (!state || !this.injectionOn) { this.sendMsg({ type: 'ui:field:response', sessionId, requestId, field: null, reason: 'failed' }); break }
         // The answer is the field's whole contents, typed or filled in: sent to the relay and nowhere else, never logged.
         Promise.all([
           this.observerRead(state.deviceId).then(fieldOf),
@@ -3459,7 +3561,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
         const { requestId, sessionId } = msg
         if (!sessionId || !requestId) break
         const state = this.deviceStates.get(sessionId)
-        if (!state) { this.sendMsg({ type: 'ui:keyboard:response', sessionId, requestId, keyboard: { shown: null } }); break }
+        if (!state || !this.injectionOn) { this.sendMsg({ type: 'ui:keyboard:response', sessionId, requestId, keyboard: { shown: null } }); break }
         this.observerRead(state.deviceId)
           .then((read) => this.sendMsg({ type: 'ui:keyboard:response', sessionId, requestId, keyboard: keyboardOf(read) }))
           .catch(() => this.sendMsg({ type: 'ui:keyboard:response', sessionId, requestId, keyboard: { shown: null } }))
@@ -3861,17 +3963,30 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
    * is whether that device is up.
    */
   async setNetworkOffline(offline: boolean): Promise<NetworkStatePayload> {
+    if (!this.injectionOn) throw new PlatformError(NETWORK_HELPER_OFF_MESSAGE)
     return this.network.setOffline(await this.soleLiveDeviceId(), offline)
   }
 
   async networkState(): Promise<NetworkStatePayload> {
+    if (!this.injectionOn) throw new PlatformError(NETWORK_HELPER_OFF_MESSAGE)
     return this.network.state(await this.soleLiveDeviceId())
   }
 
   async launchApp(bundleId: string, options?: LaunchOptions): Promise<void> {
     const problem = launchOptionsProblem(options ?? {})
     if (problem) throw new ValidationError(problem)
-    await this.simctl.launchApp(await this.soleLiveDeviceId(), bundleId, compactLaunchOptions(options))
+    const deviceId = await this.soleLiveDeviceId()
+    const blocked = this.injectionBlock(deviceId)
+    if (blocked) throw new PlatformError(blocked)
+    await this.simctl.launchApp(deviceId, bundleId, compactLaunchOptions(options))
+  }
+
+  /** Policy off: why a launch on `deviceId` is refused, or undefined when it may go ahead. An app started there would
+   *  load the library this Mac forbids, so a device is used only once its removal was read back. */
+  private injectionBlock(deviceId: string): string | undefined {
+    if (this.injectionOn || this.injectionCleared.has(deviceId)) return undefined
+    return 'tapflow has not confirmed the iOS network library was removed from this simulator, so no app is launched '
+      + 'on it. Boot it again through tapflow, or reboot the simulator.'
   }
 
   /** The one booted session, or undefined when there is no unambiguous answer. Callers that can
@@ -3979,7 +4094,9 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   // the sim's audio goes only to the browser and the host (agent Mac) stays silent. The grant is
   // primed at `tapflow agent start`; see contributing/simulator-audio.md.
   private audioEnabled(): boolean {
-    return process.env.TAPFLOW_AUDIO !== 'off' && isAudioSupported()
+    // `audio-tap` off (an admin, or `TAPFLOW_DISABLE_HELPERS`): the capture never starts, so the helper app is never
+    // built or launched by this agent.
+    return process.env.TAPFLOW_AUDIO !== 'off' && this.helperPolicy.isEnabled(AUDIO_TAP_HELPER) && isAudioSupported()
   }
 
   // Stand up the per-session loopback server the audiotap-helper streams to, pump its frames to the
@@ -4093,7 +4210,10 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
   }
 
   async openUrl(url: string): Promise<void> {
-    return this.simctl.openUrl(await this.soleLiveDeviceId(), url)
+    const deviceId = await this.soleLiveDeviceId()
+    const blocked = this.injectionBlock(deviceId)
+    if (blocked) throw new PlatformError(blocked)
+    return this.simctl.openUrl(deviceId, url)
   }
 }
 

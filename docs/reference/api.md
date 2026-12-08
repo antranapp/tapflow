@@ -1621,6 +1621,64 @@ Query:
 
 Samples are in time order, oldest first. Each is the average of the agent's reports over one minute. They are retained for 30 days. A `range` that is not one of the four values counts as `1h`.
 
+### `GET /api/v1/agents/helpers`
+
+List the connected platform agents whose [optional host helpers](/reference/configuration#optional-host-helpers) an Admin can change, including agents with no devices. Each entry's `agentKey` and `platform` are what the two routes below take.
+
+**Auth:** cookie · **Role:** Admin
+
+**Response `200`**
+
+```json
+{ "agents": [{ "agentKey": "a1b2c3", "agentName": "studio-mac", "platform": "android" }] }
+```
+
+### `GET /api/v1/agents/:agentKey/:platform/helpers` {#agent-helpers}
+
+Return one platform agent's [optional host helpers](/reference/configuration#optional-host-helpers), as that agent reports them. `agentKey` and `platform` come from `GET /api/v1/agents/helpers`.
+
+**Auth:** cookie · **Role:** Admin
+
+**Response `200`**
+
+```json
+{
+  "scope": { "platform": "ios", "account": "qa" },
+  "helpers": [
+    {
+      "id": "ios-network-hook",
+      "label": "iOS network library (DYLD_INSERT_LIBRARIES)",
+      "affects": "Network on/off for iOS simulators, ...",
+      "saved": false,
+      "running": true,
+      "runningSource": "default"
+    }
+  ]
+}
+```
+
+`saved` is what the agent reads at its next start and `running` is what it runs with now. `runningSource` is `default`, `saved`, `host-override` (`TAPFLOW_DISABLE_HELPERS` or `TAPFLOW_AUDIO=off`) or `unreadable` (the settings file exists and could not be read, so every helper is off). `account` is the macOS account whose settings file the agent uses.
+
+| Status | When |
+|--------|------|
+| `404` | No agent with that key and platform is connected. |
+| `409` | The agent is disconnecting, or is from a release without helper settings. |
+| `502` | The agent disconnected before it answered. |
+| `504` | The agent did not answer within 10 seconds. |
+
+### `PUT /api/v1/agents/:agentKey/:platform/helpers`
+
+Save helper values for that agent's next start. The response is the same as `GET`, with the new `saved` values.
+
+**Auth:** cookie · **Role:** Admin
+
+```
+Body (JSON):
+  helpers  object  required  Helper id to true (on) or false (off). Ids left out keep their saved value
+```
+
+A body that is not an object of booleans gets `400`. An id this agent does not use (`audio-tap` is the only one on Android) gets `422` with the agent's `error`, and nothing is saved. The other statuses are those of `GET`.
+
 ## Device settings {#device-settings}
 
 Settings for the QA Session device list. They are stored on the relay, and the devices on the Mac don't change. A device is named by `agent` and `deviceId`: `agent` is the device's `agentKey` in the device list (the dashboard's `agents:listed` message, which the MCP server's `list_devices` returns), and `deviceId` is the device's `id` (the UDID on iOS, `avd:<AVD name>` on Android). See [Organize the device list](/testing/qa-session#organize-devices).

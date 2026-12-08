@@ -11,6 +11,11 @@ vi.mock('@tapflowio/ios-agent', () => ({
   isAudioSupported: vi.fn(() => true),
   requestAudioPermission: vi.fn(),
 }))
+// `node:fs` is mocked above, so the real helper policy would read its file as unreadable and turn the
+// audio tap off for every case. Its own decision is tested in audioPriming.test.ts; here it is an input.
+vi.mock('../../lib/audio-priming.js', () => ({
+  shouldPrimeAudio: vi.fn(() => true),
+}))
 
 import { execFileSync, execSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, appendFileSync, readdirSync } from 'node:fs'
@@ -18,6 +23,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { confirm, text } from '@clack/prompts'
 import { runSetupAndroid, runSetupIos } from '../../lib/setup.js'
+import { shouldPrimeAudio } from '../../lib/audio-priming.js'
 
 const mockExecSync = vi.mocked(execSync)
 const mockExecFileSync = vi.mocked(execFileSync)
@@ -764,6 +770,15 @@ describe('runSetupIos', () => {
     expect(findStep(results, 'audio permission')?.detail).toContain('agent start')
     // The step behind it, reported — the half a silent exit 0 swallowed.
     expect(findStep(results, 'network filter')?.ok).toBe(true)
+  })
+
+  it('the audio tap turned off on this Mac: no prompt and no permission helper, and the step says why', async () => {
+    vi.mocked(shouldPrimeAudio).mockReturnValueOnce(false)
+    const { requestAudioPermission } = await import('@tapflowio/ios-agent')
+    const results = await runSetupIos()
+    expect(mockConfirm).not.toHaveBeenCalled()
+    expect(requestAudioPermission).not.toHaveBeenCalled()
+    expect(findStep(results, 'audio output')?.detail).toContain('audio tap helper is turned off')
   })
 
   it.each(NON_INTERACTIVE)('넷필터 미설치면 설치를 묻지 않는다 (%s)', async (_shape, notATerminal) => {

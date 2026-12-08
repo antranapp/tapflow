@@ -3,6 +3,7 @@ import type { TunnelRuntime } from '@tapflowio/relay'
 import { AgentRegistry } from '@tapflowio/agent-core'
 import path from 'path'
 import { requestAudioPermission, isAudioSupported } from '@tapflowio/ios-agent'
+import { shouldPrimeAudio } from '../lib/audio-priming.js'
 import '@tapflowio/android-agent'
 import { banner, createSpinner, step, warn } from '../lib/print.js'
 import { startConfiguredTunnel, tunnelExitHandlers, tunnelRuntimeFor } from '../lib/tunnel-runner.js'
@@ -37,8 +38,8 @@ export async function cmdStart(opts: StartOptions): Promise<void> {
   // Prime the audio-capture permission (audio is on by default) — shared by iOS capture and Android
   // host-mute (#341), both via the same signed helper / TCC grant. Non-blocking: if the grant already
   // exists the helper exits silently; otherwise the operator gets the one-time modal.
-  if ((platformsToRun.includes('ios') || platformsToRun.includes('android')) &&
-      process.env.TAPFLOW_AUDIO !== 'off' && isAudioSupported()) {
+  // Skipped for a platform whose audio tap an admin turned off: no helper runs there, so nothing to ask for.
+  if (shouldPrimeAudio(platformsToRun, { supported: isAudioSupported })) {
     requestAudioPermission(false)
   }
 

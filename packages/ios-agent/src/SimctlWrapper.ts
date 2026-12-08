@@ -46,6 +46,9 @@ const KEYBOARD_READ_TIMEOUT_MS = 800
 // 5 s for the read, and every later read on the device queues behind this one, so it is bounded within that. A timeout
 // reads as running (not judged), never as gone.
 const APP_RUNNING_TIMEOUT_MS = 2_000
+// The network library's removal, with its policy off, runs before the agent registers and inside a boot: a launchctl
+// that hangs must fail the removal, which then keeps the device out of use, rather than hold either one forever.
+export const LAUNCHCTL_ENV_TIMEOUT_MS = 5_000
 // One `defaults` call inside the device, 0.3 s measured; bounded since a boot waits on it.
 const APP_ACCESSIBILITY_TIMEOUT_MS = 5_000
 // A run reset's device-wide commands take about a second each (measured: keychain 1.0 s, privacy 0.5 s, location 0.5 s).
@@ -706,6 +709,19 @@ export class SimctlWrapper {
    */
   async setSimulatorEnv(udid: string, name: string, value: string): Promise<void> {
     await this.runner.exec('spawn', udid, 'launchctl', 'setenv', name, value)
+  }
+
+  /** Remove a variable `setSimulatorEnv` set, for processes the simulator starts from now on. Processes already
+   *  running keep their environment. */
+  async unsetSimulatorEnv(udid: string, name: string): Promise<void> {
+    await this.runner.execWithOpts({ timeoutMs: LAUNCHCTL_ENV_TIMEOUT_MS }, 'spawn', udid, 'launchctl', 'unsetenv', name)
+  }
+
+  /** The value the simulator's launchd holds for `name`, or null for none. `launchctl getenv` prints an empty line
+   *  for an unset variable; a failed spawn throws, so "could not read" is never mistaken for "not set". */
+  async getSimulatorEnv(udid: string, name: string): Promise<string | null> {
+    const out = (await this.runner.execWithOpts({ timeoutMs: LAUNCHCTL_ENV_TIMEOUT_MS }, 'spawn', udid, 'launchctl', 'getenv', name)).trim()
+    return out === '' ? null : out
   }
 
   /** Whether `bundleId` has a process on the device: its `UIKitApplication:<bundle>[…]` job in `launchctl list`. */

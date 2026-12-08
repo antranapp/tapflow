@@ -1,4 +1,4 @@
-import type { ApiToken, App, Build, Comment, Recording, ReleaseGroup, ResourcePoint, RunDetail, RunListItem, TeamMember, WorkspaceSettings } from '@/lib/types'
+import type { AgentHelperState, ApiToken, App, Build, Comment, Recording, ReleaseGroup, ResourcePoint, RunDetail, RunListItem, TeamMember, WorkspaceSettings } from '@/lib/types'
 import { VIDEO_FORMAT_VERSION, type VideoIndex } from './runVideo'
 import { api } from '@/lib/api'
 import type { AuthUser } from '@/hooks/useAuth'
@@ -27,6 +27,8 @@ export const queryKeys = {
   captureSnapshot: (sessionId: string, openedAt: number) => ['capture', 'snapshot', sessionId, openedAt] as const,
   agents: ['agents'] as const,
   resourceHistory: (agent: string, range: string) => ['agents', agent, 'resources', range] as const,
+  agentHelpers: (agentKey: string, platform: string) => ['agents', agentKey, platform, 'helpers'] as const,
+  agentHelperTargets: ['agents', 'helper-targets'] as const,
   /** Every filter is in the key, so changing one never shows another filter's rows as this one's. */
   runs: (filters: RunFilters & RunCursor) => ['runs', 'list', filters] as const,
   run: (id: string) => ['runs', 'detail', id] as const,
@@ -96,6 +98,48 @@ export async function getResourceHistory(agent: string, range: string, signal?: 
   const res = await fetch(`/api/v1/agents/${encodeURIComponent(agent)}/resources?range=${range}`, { credentials: 'include', signal })
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   return res.json() as Promise<ResourcePoint[]>
+}
+
+/** One platform agent's optional host helpers, as that agent reported them: saved for its next start, and running now. */
+export interface AgentHelpersView {
+  scope: { platform: string; account: string }
+  helpers: AgentHelperState[]
+  error?: string
+}
+
+const agentHelpersPath = (agentKey: string, platform: string) =>
+  `/api/v1/agents/${encodeURIComponent(agentKey)}/${encodeURIComponent(platform)}/helpers`
+
+/** The relay's words for why it could not ask the agent (not connected, too old, no answer), or a generic line. */
+async function helpersError(res: Response, verb: string): Promise<Error> {
+  const body = await res.json().catch(() => null) as { error?: string } | null
+  return new Error(body?.error ?? `Could not ${verb} the helper settings (${res.status})`)
+}
+
+/** A connected agent an Admin can open the helper settings of, whether or not it has devices. */
+export interface AgentHelperTarget { agentKey: string; agentName: string; platform: string }
+
+export async function getAgentHelperTargets(): Promise<AgentHelperTarget[]> {
+  const res = await fetch('/api/v1/agents/helpers', { credentials: 'include' })
+  if (!res.ok) throw await helpersError(res, 'list')
+  return ((await res.json()) as { agents: AgentHelperTarget[] }).agents
+}
+
+export async function getAgentHelpers(agentKey: string, platform: string): Promise<AgentHelpersView> {
+  const res = await fetch(agentHelpersPath(agentKey, platform), { credentials: 'include' })
+  if (!res.ok) throw await helpersError(res, 'read')
+  return res.json() as Promise<AgentHelpersView>
+}
+
+export async function putAgentHelpers(agentKey: string, platform: string, helpers: Record<string, boolean>): Promise<AgentHelpersView> {
+  const res = await fetch(agentHelpersPath(agentKey, platform), {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ helpers }),
+  })
+  if (!res.ok) throw await helpersError(res, 'save')
+  return res.json() as Promise<AgentHelpersView>
 }
 
 /** Resolves when a password-reset token is still good. Throws for one the relay refuses. */

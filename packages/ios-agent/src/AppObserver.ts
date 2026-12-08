@@ -108,6 +108,12 @@ export class AppObserver {
     }
   }
 
+  /** The device's directory gone, for an agent whose policy keeps the library off: nothing is asked there, and an app
+   *  an earlier agent armed finds no request and no touch flag. */
+  async clear(udid: string): Promise<void> {
+    await rm(this.dir(udid), { force: true, recursive: true })
+  }
+
   /** Whether the app reports each touch-down (record-time observation): the `touches` file app-observer.m looks for. */
   async watchTouches(udid: string, on: boolean): Promise<void> {
     const flag = join(this.dir(udid), 'touches')
