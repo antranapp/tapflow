@@ -334,6 +334,7 @@ type Unacked = Inbound<
 
 /** Just past `mcp-server`'s 30s shutdown deadline, so an entry outlives every caller still waiting on it. */
 const SHUTDOWN_REQUESTER_TTL_MS = 35_000
+const DESTRUCTIVE_OPERATION_TTL_MS = 60_000
 /**
  * How long a tracked boot lives without an answer. The same horizon as both clients'
  * `BOOT_DEADLINE_MS`: past it the caller has already timed out, so the entry is pure
@@ -1086,6 +1087,8 @@ export class RelayServer {
     if (others.size > 0) {
       this.pushLog(`heartbeat terminated ${[...others].map(([role, n]) => `${n} ${role}`).join(', ')} socket(s)`)
     }
+    const now = this.now()
+    for (const session of this.sessions.all()) this.expireDestructive(session, now)
     this.sweepGoneDevices()
   }
 
@@ -3542,18 +3545,26 @@ export class RelayServer {
     return base === null ? {} : { shareUrl: `${base}/app-center/session/${encodeURIComponent(sessionId)}?t=${encodeURIComponent(token)}` }
   }
 
-  /** A dropped requester or a timeout does not cancel work already running on the device. */
+  private expireDestructive(session: Session, now: number): void {
+    if (!session.pendingDestructive) return
+    for (const [key, entry] of session.pendingDestructive) {
+      if (entry.expiresAt <= now) session.pendingDestructive.delete(key)
+    }
+  }
+
+  /** Duplicate or id-less operations have indistinguishable replies. Keep their count until all
+   *  answer or the newest dispatch reaches its deadline. */
   private trackDestructive(session: Session, type: 'device:shutdown' | 'app:clear-state', requestId: string | undefined, event: 'sent' | 'answered'): void {
     const key = type + ':' + (requestId ?? '')
+    const entry = session.pendingDestructive?.get(key)
     if (event === 'sent') {
+      const now = this.now()
       const pending = session.pendingDestructive ??= new Map()
-      pending.set(key, (pending.get(key) ?? 0) + 1)
-    } else {
-      const pending = session.pendingDestructive
-      const count = pending?.get(key)
-      if (!pending || !count) return
-      if (count === 1) pending.delete(key)
-      else pending.set(key, count - 1)
+      const count = entry && entry.expiresAt > now ? entry.count : 0
+      pending.set(key, { count: count + 1, expiresAt: now + DESTRUCTIVE_OPERATION_TTL_MS })
+    } else if (entry) {
+      entry.count -= 1
+      if (entry.count === 0) session.pendingDestructive?.delete(key)
     }
   }
 
@@ -3587,16 +3598,17 @@ export class RelayServer {
       return
     }
     // A person's session only, and only by whoever holds it — from any of their sockets, as every other command.
-    if (!this.ownsSession(ws, session) || !session.browserSocket) {
+    if (!this.ownsSession(ws, session) || !session.browserSocket || !this.dashboardCookies.has(session.browserSocket)) {
       return this.refuseShare(ws, msg.sessionId, 'share:open', 'not-permitted', 'Only the person using the device can share it.')
     }
     if (isAiClientKind(session.holderKind)) {
       return this.refuseShare(ws, msg.sessionId, 'share:open', 'not-shareable', 'A session an AI client holds is watched, not shared.')
     }
+    this.expireDestructive(session, this.now())
     if (!session.readySent || session.pendingInstall || session.pendingDestructive?.size || [...this.pendingBoots.values()].some((p) => p.sessionId === session.id)) {
       return this.refuseShare(ws, session.id, 'share:open', 'busy-switching', 'Wait for the current device operation to finish before sharing.')
     }
-    const share = this.sessions.openShare(session.id, session.browserSocket, this.participantIdentity(ws))
+    const share = this.sessions.openShare(session.id, session.browserSocket, this.participantIdentity(session.browserSocket))
     if (!share) return this.refuseShare(ws, msg.sessionId, 'share:open', 'not-permitted', 'Only the person using the device can share it.')
     this.sendTo(ws, { type: 'share:opened', sessionId: session.id, token: share.token, ...this.shareUrlField(session.id, share.token) })
     this.broadcastPresence(session.id)

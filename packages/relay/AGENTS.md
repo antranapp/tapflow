@@ -245,8 +245,8 @@ iOS build format: `.app.zip` **or** `.tar.gz`/`.tgz` (EAS `eas build` simulator 
   - **Cursor movement is rate-limited per socket (30/s on the injected clock) and skipped under backpressure. A
     departure sends one hide for a visible cursor. The last skipped position can precede it when the peer has room. Cursor frames never reach the
     agent, a capture or a log.**
-  - Opening, joining, taking control, resetting the link and stopping sharing require a signed-in dashboard cookie. A holder can open sharing once the
-    device is ready and destructive operations have finished. Only the sharer can retrieve the open link, including
+  - Opening, joining, taking control, resetting the link and stopping sharing require a signed-in dashboard cookie. The socket that will drive must also carry this cookie.
+    A clear-state or shutdown blocks opening a ready device for sharing until the agent answers, rebinds or the 60-second deadline passes. Only the sharer can retrieve the open link, including
     from a participating tab that is watching. A new participant needs the current invitation token.
     **A person who was in may come back without it until the share ends** — so Reset link keeps out newcomers only,
     and Stop sharing is what removes someone.

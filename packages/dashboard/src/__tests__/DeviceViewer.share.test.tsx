@@ -162,6 +162,8 @@ describe('a viewer joined by a share link', () => {
       act(() => vi.advanceTimersByTime(5_000))
       expect(sent()).toEqual([{ type: 'share:join', sessionId: 's1', token: 'tok' }])
       deliverAll({ ...refused, reason: 'bad-token' })
+      expect(sent().at(-1)).toEqual({ type: 'share:join', sessionId: 's1' })
+      deliverAll({ ...refused, reason: 'bad-token' })
       send.mockClear()
       act(() => vi.advanceTimersByTime(5_000))
       expect(sent()).toEqual([])
@@ -170,10 +172,24 @@ describe('a viewer joined by a share link', () => {
     }
   })
 
-  it('says why a link did not work', () => {
+  it.each([true, false])('tries the signed-in account once after an expired invitation (returning=%s)', returning => {
     render(<DeviceViewer sessionId="s1" deviceId="" attach={{ token: 'old' }} />)
-    deliverAll({ type: 'share:refused', sessionId: 's1', request: 'share:join', reason: 'bad-token', message: 'no' })
-    expect(screen.getByRole('status').textContent).toMatch(/no longer works/)
+    const rejected = { type: 'share:refused', sessionId: 's1', request: 'share:join', reason: 'bad-token', message: 'expired' } as const
+    expect(sent()).toEqual([{ type: 'share:join', sessionId: 's1', token: 'old' }])
+    deliverAll(rejected)
+    expect(sent()).toEqual([
+      { type: 'share:join', sessionId: 's1', token: 'old' },
+      { type: 'share:join', sessionId: 's1' },
+    ])
+    expect(screen.queryByText(/no longer works/)).toBeNull()
+    if (returning) {
+      deliverAll(joinedBy(7), presence('b', 'a'))
+      expect(screen.getByRole('button', { name: /take control/i })).toBeTruthy()
+    } else {
+      deliverAll(rejected)
+      expect(screen.getByRole('status').textContent).toMatch(/no longer works/)
+    }
+    expect(types()).toEqual(['share:join', 'share:join'])
   })
 
   it('says the share was stopped, for a viewer', () => {

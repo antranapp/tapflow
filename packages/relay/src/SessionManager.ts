@@ -73,7 +73,7 @@ export interface Session {
   deviceInfo?: DeviceDetails
   idleTimer: ReturnType<typeof setTimeout> | null
   deferredIdleShutdown?: true
-  pendingDestructive?: Map<string, number>
+  pendingDestructive?: Map<string, { count: number; expiresAt: number }>
   /** Whether the last holder to let go was an AI client holding the device for itself. Read with `idleTimer`: a device whose idle countdown is
    *  running for a person is theirs to come back to, and a lease must not take it and wipe it. `lastBoot` cannot
    *  say so — it names whoever cold-booted the device, and a person picks up automation's devices warm. */
@@ -599,6 +599,7 @@ export class SessionManager {
   remove(sessionId: string): void {
     const session = this.sessions.get(sessionId)
     if (!session) return
+    session.pendingDestructive?.clear()
     this.evictWatchers(sessionId, 'session-ended', () => true)
     this.evictParticipants(sessionId, 'session-ended', () => true)
     session.share = undefined
@@ -723,6 +724,7 @@ export class SessionManager {
   rebind(sessionId: string, agentSocket: WebSocket, device: DeviceReport, agent: AgentIdentity): void {
     const session = this.sessions.get(sessionId)
     if (!session) return
+    session.pendingDestructive?.clear()
     const old = session.agentSocket
 
     // Drop from the old socket's set BEFORE reassigning. `remove()` dereferences the index through

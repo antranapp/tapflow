@@ -85,7 +85,13 @@ export function DeviceViewer({ sessionId, deviceId: deviceIdProp, formFactor, pl
   const keptRef = useRef(false);
   const evictedRef = useRef(false);
   const isAttach = attach !== undefined;
-  const attachToken = attach?.token;
+  // SharedSession keys this mount by session and invitation. Once the relay rejects the invitation,
+  // only the signed-in account can admit this tab, including on any later full-room retry.
+  const joinToken = useRef(attach?.token);
+  const joinShare = useCallback(() => {
+    const token = joinToken.current;
+    sendRef.current({ type: 'share:join', sessionId, ...(token ? { token } : {}) });
+  }, [sessionId]);
   // **Watching someone else drive, as of the last message.** A link-joined page is a viewer from the start: the relay
   // sends it the screen (and a `device:ready`) before the presence that names the driver, and installing on that ready
   // would be refused — or, had it been allowed, would wipe the app under the person driving.
@@ -342,9 +348,17 @@ export function DeviceViewer({ sessionId, deviceId: deviceIdProp, formFactor, pl
       setKept(keptRef.current);
       evictedRef.current = !keptRef.current;
     }
-    if (msg.type === 'share:refused' && msg.request === 'share:join') evictedRef.current = true;
+    if (msg.type === 'share:refused' && msg.request === 'share:join') {
+      if (msg.reason === 'bad-token' && joinToken.current) {
+        joinToken.current = undefined;
+        joinShare();
+        return;
+      }
+      evictedRef.current = true;
+    }
     if (handleShare(msg)) return;
     if (msg.type === 'share:joined') {
+      joinToken.current = undefined;
       evictedRef.current = false;
       // **Joined as it is: no boot, no install.** The device is running and the app is on it, which is the whole promise
       // of a shared link. A later install (a reconnect's) asks the relay to keep what is there.
@@ -745,7 +759,7 @@ export function DeviceViewer({ sessionId, deviceId: deviceIdProp, formFactor, pl
           return;
       }
     }
-  }, [sessionId, buildId, buildIdProp, onSessionEnded, resetMode, installed, agentAway, sendBoot, captureOpen, appLogFeed, roleNow, handleShare, viewingNow, onShareOwnership]);
+  }, [sessionId, buildId, buildIdProp, onSessionEnded, resetMode, installed, agentAway, sendBoot, captureOpen, appLogFeed, roleNow, handleShare, viewingNow, onShareOwnership, joinShare]);
 
   const handleBinaryFrame = useCallback((data: ArrayBuffer) => {
     const envelope = parseEnvelopeHeader(data);
@@ -793,21 +807,19 @@ export function DeviceViewer({ sessionId, deviceId: deviceIdProp, formFactor, pl
     if (!connected || evictedRef.current) return;
     // A page in a share joins it again on a reconnect: the relay refuses `session:start` while others are in.
     if ((isAttach && !keptRef.current) || roleNow().shared) {
-      send({ type: 'share:join', sessionId, ...(attachToken && !roleNow().shared ? { token: attachToken } : {}) });
+      joinShare();
     } else {
       send({ type: 'session:start', sessionId, clientKind: 'dashboard' });
     }
-  }, [connected, send, sessionId, isAttach, attachToken, roleNow]);
+  }, [connected, send, sessionId, isAttach, joinShare, roleNow]);
 
   const joinRefusal = share.state.refusal?.request === 'share:join' ? share.state.refusal : null;
   useEffect(() => {
     if (!connected || joinRefusal?.reason !== 'participants-full') return;
     // The relay may still count this tab's previous socket until its heartbeat expires.
-    const timer = setTimeout(() => {
-      send({ type: 'share:join', sessionId, ...(attachToken && !roleNow().shared ? { token: attachToken } : {}) });
-    }, 2_000);
+    const timer = setTimeout(joinShare, 2_000);
     return () => clearTimeout(timer);
-  }, [connected, joinRefusal, send, sessionId, attachToken, roleNow]);
+  }, [connected, joinRefusal, joinShare]);
 
   // Leaving the page leaves the share. A layout effect for `useAgentSession`'s reason: it must run before `useRelay`
   // closes the socket. The QA page skips its separate shutdown for this shared session.

@@ -39,6 +39,7 @@ describe('a shared session, through the relay', () => {
   let agentName: string
   let buildA: number
   let buildB: number
+  let now: number
   let seq = 0
   const open: WebSocket[] = []
 
@@ -149,8 +150,8 @@ describe('a shared session, through the relay', () => {
   beforeEach(async () => {
     seq++
     agentName = `share-agent-${seq}`
-    // A fixed clock: the cursor limit is then exact rather than racing the real one.
-    server = new RelayServer({ port: 0, tunnelPort: 0, uploadsDir, idleTimeoutMs: IDLE, agentGraceMs: 5_000, now: () => 1_000_000 })
+    now = 1_000_000
+    server = new RelayServer({ port: 0, tunnelPort: 0, uploadsDir, idleTimeoutMs: IDLE, agentGraceMs: 5_000, now: () => now })
     await server.start()
     relayPort = (server.address() as net.AddressInfo).port
     tunnelPort = (server.tunnelAddress() as net.AddressInfo).port
@@ -199,6 +200,90 @@ describe('a shared session, through the relay', () => {
     }
     alice.send(JSON.stringify({ type: 'share:open', sessionId }))
     expect((await waitForType<ShareOpened>(alice, 'share:opened')).token).toBeTruthy()
+  })
+
+  async function holderWithPendingClear(): Promise<WebSocket> {
+    const { alice } = await aliceShares()
+    alice.send(JSON.stringify({ type: 'share:close', sessionId }))
+    await waitForType(alice, 'share:ended')
+    alice.send(JSON.stringify({ type: 'app:clear-state', sessionId, requestId: 'clear', payload: { bundleId: 'com.example.share' } }))
+    await waitForType(agent, 'app:clear-state')
+    return alice
+  }
+
+  it('forgets destructive operations from the previous agent and can share after rebind', async () => {
+    const alice = await holderWithPendingClear()
+    alice.send(JSON.stringify({ type: 'device:shutdown', sessionId, requestId: 'stop', payload: { deviceId: 'dev-1' } }))
+    await waitForType(agent, 'device:shutdown')
+    const originalId = sessionId
+    const session = server['sessions'].get(sessionId)!
+    expect(session.pendingDestructive?.size).toBe(2)
+    const closed = new Promise<void>(resolve => session.agentSocket.once('close', () => resolve()))
+    agent.terminate()
+    await closed
+    agent = await registerAgent()
+    expect(sessionId).toBe(originalId)
+    expect(session.pendingDestructive?.size ?? 0).toBe(0)
+    alice.send(JSON.stringify({ type: 'device:boot', sessionId, requestId: 'rebound', payload: { deviceId: 'dev-1' } }))
+    await waitForType(agent, 'device:boot')
+    agent.send(JSON.stringify({ type: 'device:ready', sessionId, requestId: 'rebound', payload: { deviceId: 'dev-1', cold: false } }))
+    await waitForType(alice, 'device:ready')
+    alice.send(JSON.stringify({ type: 'share:open', sessionId }))
+    expect((await waitForType<ShareOpened>(alice, 'share:opened')).token).toBeTruthy()
+  })
+
+  it('expires lost destructive replies independently on the injected clock', async () => {
+    const alice = await holderWithPendingClear()
+    const session = server['sessions'].get(sessionId)!
+    now += 59_999
+    alice.send(JSON.stringify({ type: 'device:shutdown', sessionId, payload: { deviceId: 'dev-1' } }))
+    await waitForType(agent, 'device:shutdown')
+    server['runHeartbeat']([])
+    expect(session.pendingDestructive?.size).toBe(2)
+    now++
+    server['runHeartbeat']([])
+    expect(session.pendingDestructive?.size).toBe(1)
+    alice.send(JSON.stringify({ type: 'share:open', sessionId }))
+    expect((await waitForType<ShareRefused>(alice, 'share:refused')).reason).toBe('busy-switching')
+    now += 59_999
+    alice.send(JSON.stringify({ type: 'share:open', sessionId }))
+    await barrier(alice)
+    expect(await waitForTypeOrNull<ShareOpened>(alice, 'share:opened', 0)).toMatchObject({ sessionId })
+  })
+
+  it('clears the remaining destructive operations when the session is removed', async () => {
+    const alice = await holderWithPendingClear()
+    const session = server['sessions'].get(sessionId)!
+    expect(session.pendingDestructive?.size).toBe(1)
+    alice.send(JSON.stringify({ type: 'session:end', sessionId }))
+    await barrier(alice)
+    expect(server['sessions'].get(sessionId)).toBeUndefined()
+    expect(session.pendingDestructive?.size ?? 0).toBe(0)
+  })
+
+  it('checks the enrolled driver’s dashboard cookie when another socket opens the share', async () => {
+    const pat = await viewPatSocket()
+    const cookie = await browser(1, 'alice')
+    pat.send(JSON.stringify({ type: 'session:start', sessionId }))
+    await waitForType(pat, 'session:joined')
+    pat.send(JSON.stringify({ type: 'device:boot', sessionId, requestId: 'ready', payload: { deviceId: 'dev-1' } }))
+    await waitForType(agent, 'device:boot')
+    agent.send(JSON.stringify({ type: 'device:ready', sessionId, requestId: 'ready', payload: { deviceId: 'dev-1', cold: false } }))
+    await waitForType(pat, 'device:ready')
+
+    cookie.send(JSON.stringify({ type: 'share:open', sessionId }))
+    await barrier(cookie)
+    expect(await waitForTypeOrNull<ShareRefused>(cookie, 'share:refused', 0)).toMatchObject({ reason: 'not-permitted' })
+    expect(server['sessions'].participantsOf(sessionId)).toHaveLength(0)
+
+    cookie.send(JSON.stringify({ type: 'session:start', sessionId }))
+    await waitForType(cookie, 'session:joined')
+    const otherCookieSocket = await browser(1, 'alice')
+    otherCookieSocket.send(JSON.stringify({ type: 'share:open', sessionId }))
+    expect((await waitForType<ShareOpened>(otherCookieSocket, 'share:opened')).token).toBeTruthy()
+    const p = await waitForType<SharePresence>(cookie, 'share:presence')
+    expect(p.participants).toHaveLength(1)
+    expect(p.driver).toBe(p.you)
   })
 
   it.each([false, true])('checks vacancy at rebind after idle expiry during agent absence (reoccupied=%s)', async (reoccupied) => {
