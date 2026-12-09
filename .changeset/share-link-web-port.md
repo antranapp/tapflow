@@ -2,6 +2,6 @@
 "@tapflowio/relay": patch
 ---
 
-<!-- changelog: internal — an installed relay serves the dashboard on its own port, so the fallback link is unchanged there; only a dashboard served on another port (Vite under `pnpm dev`) sees a different link -->
+<!-- changelog: internal — only the dashboard's dev server (`pnpm dev`) builds a different link; a built dashboard keeps the relay's port as before -->
 
-When the relay reports no public address, a link the dashboard builds for a teammate (share, invite, password reset) uses the relay's LAN host with the port the page was loaded from, not the relay's port. Under `pnpm dev` the link pointed at the relay on 4000, which serves no dashboard there.
+Under `pnpm dev`, when the relay reports no public address, a link the dashboard builds for a teammate (share, invite, password reset, comment) uses the dev server's port instead of the relay's, which serves no dashboard in dev.
