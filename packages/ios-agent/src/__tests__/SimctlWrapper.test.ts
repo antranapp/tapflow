@@ -42,6 +42,13 @@ function mockRunner(outputs: Record<string, string> = {}): SimctlRunner {
 }
 
 describe('SimctlWrapper', () => {
+  it('reuses a simulator booted concurrently when the diagnostic is in the error message', async () => {
+    const runner = mockRunner()
+    vi.mocked(runner.exec).mockRejectedValueOnce(new Error('Unable to boot device in current state: Booted'))
+    await expect(new SimctlWrapper(runner).boot('a')).resolves.toBeUndefined()
+    expect(runner.exec).toHaveBeenCalledWith('boot', 'a')
+  })
+
   // A multi-panel device (iPhone Duo) is told apart by its type's capabilities.plist, read once per connect
   // and only for the types present. Mutations: count every display (TVOut and CarPlay then make every
   // phone "multi-panel"); read every type; let one unreadable plist fail the whole lookup.

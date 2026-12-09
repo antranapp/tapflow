@@ -245,7 +245,7 @@ export class SimctlWrapper {
     } catch (err: unknown) {
       const stderr = (err as { stderr?: string }).stderr ?? ''
       // already booted is not an error
-      if (stderr.includes('Unable to boot device in current state: Booted')) return
+      if ([stderr, err instanceof Error ? err.message : ''].some(text => text.includes('Unable to boot device in current state: Booted'))) return
       throw err
     }
   }

@@ -124,9 +124,11 @@ import { SimctlWrapper } from '../SimctlWrapper'
 import { LeanStore, parseDisabledStore } from '../LeanStore'
 import { labelsFor } from '../serviceTiers'
 import type { ServiceTier } from '@tapflowio/protocol'
+import { AgentDeviceBackend, type InteractionTree } from '@tapflowio/agent-core'
 import { LEAN_LABELS } from '../leanLabels'
 import { TouchHelper } from '../TouchHelper'
 import { XCUITreeReader } from '../XCUITreeReader'
+import { parseTreeTextWithAspect } from '../xcuiTree'
 import { AppObserver, type AppTouch, type AppTouchReport } from '../AppObserver'
 import { AppAccessibility } from '../AppAccessibility'
 import { DispatchLog } from '../DispatchLog'
@@ -842,6 +844,440 @@ describe('IOSAgent', () => {
 
       agent.disconnect()
       browser.close()
+    })
+  })
+
+  describe('MCP UI tree sources', () => {
+    afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs() })
+
+    const nativeTree: InteractionTree = { elements: [], aspect: 2 }
+    const externalTree: InteractionTree = { elements: [], interfaceTurn: 270, aspect: 0.5 }
+
+    async function setup(options: ConstructorParameters<typeof IOSAgent>[0], doctorError?: string, simctl = mockSimctl(true)) {
+      vi.stubEnv('TAPFLOW_UI_TREE_IOS', undefined)
+      const start = vi.spyOn(AgentDeviceBackend.prototype, 'start').mockImplementation(async function (this: AgentDeviceBackend) {
+        if (doctorError) throw new Error(doctorError)
+        this.capabilities.add('ui-tree')
+      })
+      const bind = vi.spyOn(AgentDeviceBackend.prototype, 'bind').mockResolvedValue()
+      const stop = vi.spyOn(AgentDeviceBackend.prototype, 'stop').mockResolvedValue()
+      const warm = vi.spyOn(AgentDeviceBackend.prototype, 'warm').mockResolvedValue()
+      const snapshot = vi.spyOn(AgentDeviceBackend.prototype, 'queryUITree').mockResolvedValue(externalTree)
+      const tap = vi.spyOn(AgentDeviceBackend.prototype, 'tap').mockResolvedValue('delivered')
+      const readNative = vi.spyOn(XCUITreeReader.prototype, 'readWithTurn').mockResolvedValue(nativeTree)
+      const warmNative = vi.spyOn(XCUITreeReader.prototype, 'warm').mockImplementation(() => {})
+      const agent = new IOSAgent({ interactionBackend: 'native', ...options }, simctl)
+      await agent.connect(`ws://localhost:${port}`)
+      const internals = agent as unknown as {
+        deviceStates: Map<string, { loadedChrome: Pick<ChromeData, 'logicalWidth' | 'logicalHeight'> }>
+        lastBundleIds: Map<string, string>
+        handleRelayMessage(msg: { type: string; sessionId: string; requestId?: string; payload?: unknown }): void
+        sendMsg(msg: { type: string; requestId?: string }): void
+        network: SimulatorNetwork
+        ownedDevices: Set<string>
+        installBuild(deviceId: string, filePath: string, bundleId?: string): Promise<void>
+        ws: WebSocket
+      }
+      internals.lastBundleIds.set('dev-1', 'com.app')
+      internals.deviceStates.get(agent.sessionId!)!.loadedChrome = { logicalWidth: 402, logicalHeight: 874 }
+      const sent = vi.spyOn(internals, 'sendMsg')
+      const emit = (type: string, payload?: unknown, requestId?: string) =>
+        internals.handleRelayMessage({ type, sessionId: agent.sessionId!, requestId, payload })
+      const reply = async (requestId: string) => vi.waitFor(() => {
+        const found = sent.mock.calls.find(([msg]) => msg.requestId === requestId && msg.type !== 'device:booting')?.[0]
+        expect(found).toBeDefined()
+        return found
+      })
+      const query = (requestId: string) => {
+        emit('ui:tree:request', undefined, requestId)
+        return reply(requestId)
+      }
+      return { agent, emit, query, reply, start, bind, stop, warm, snapshot, tap, readNative, warmNative, internals, simctl }
+    }
+
+    it.each([
+      { interactionBackend: 'agent-device', expected: nativeTree },
+      { interactionBackend: 'agent-device', uiTreeSource: 'input', expected: externalTree },
+      { interactionBackend: 'native', uiTreeSource: 'input', expected: nativeTree },
+      { interactionBackend: 'native', uiTreeSource: 'agent-device', expected: externalTree },
+      { interactionBackend: 'agent-device', uiTreeSource: 'invalid', expected: nativeTree },
+    ])('selects $uiTreeSource with $interactionBackend input', async ({ expected, ...options }) => {
+      const h = await setup(options)
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        expect(await h.query('tree')).toMatchObject({ type: 'ui:tree:response', ...expected })
+      } finally { h.agent.disconnect() }
+    })
+
+    it('routes trees by holder kind and releases the external source for the next reader', async () => {
+      const h = await setup({ uiTreeSource: 'agent-device' })
+      try {
+        expect(await h.query('browser')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        h.emit('interaction:holder', { mcp: true })
+        expect(await h.query('mcp')).toMatchObject({ type: 'ui:tree:response', ...externalTree })
+        h.emit('interaction:holder', { mcp: false })
+        expect(await h.query('next-browser')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        expect(h.start).toHaveBeenCalledTimes(1)
+        expect(h.stop.mock.instances).toEqual(h.snapshot.mock.instances)
+      } finally { h.agent.disconnect() }
+    })
+
+    it.each(['native', 'agent-device'])('serves independent sources with %s input and tears each instance down once', async (interactionBackend) => {
+      const h = await setup({ interactionBackend, uiTreeSource: 'agent-device' })
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('device:boot', { deviceId: 'dev-1', automation: true }, 'boot')
+        expect(await h.reply('boot')).toMatchObject({ type: 'device:ready' })
+        expect(h.warm).toHaveBeenCalledTimes(1)
+        expect(h.warmNative).toHaveBeenCalledTimes(0)
+        expect(await h.query('tree')).toMatchObject({ type: 'ui:tree:response', ...externalTree })
+        h.emit('input:touch:start', { x: 0.3, y: 0.5 })
+        h.emit('input:touch:end', { x: 0.3, y: 0.5 }, 'tap')
+        expect(await h.reply('tap')).toMatchObject({ type: 'input:done' })
+        expect(h.start.mock.instances).toEqual(h.snapshot.mock.instances)
+        expect(h.tap.mock.instances).toEqual(interactionBackend === 'native' ? [] : h.snapshot.mock.instances)
+        h.emit('interaction:holder', { mcp: false })
+        await vi.waitFor(() => expect(h.stop.mock.instances).toEqual(h.snapshot.mock.instances))
+      } finally { h.agent.disconnect() }
+    })
+
+    it.each(['doctor', 'bind'])('falls back to native when %s fails', async (stage) => {
+      const h = await setup({ uiTreeSource: 'agent-device' }, stage === 'doctor' ? 'doctor refused' : undefined)
+      if (stage === 'bind') h.bind.mockRejectedValueOnce(new Error('open refused'))
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        expect(await h.query('first')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        expect(await h.query('second')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        expect(h.stop).toHaveBeenCalledTimes(1)
+      } finally { h.agent.disconnect() }
+    })
+
+    it('answers a bound snapshot error and keeps subsequent reads on the same source', async () => {
+      const h = await setup({ uiTreeSource: 'agent-device' })
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        expect(await h.query('first')).toMatchObject({ type: 'ui:tree:response', ...externalTree })
+        h.snapshot.mockRejectedValueOnce(new Error('snapshot refused'))
+        expect(await h.query('error')).toMatchObject({ type: 'ui:tree:error', message: 'snapshot refused' })
+        expect(await h.query('next')).toMatchObject({ type: 'ui:tree:response', ...externalTree })
+        expect(h.snapshot).toHaveBeenCalledTimes(3)
+        expect(h.readNative).toHaveBeenCalledTimes(0)
+      } finally { h.agent.disconnect() }
+    })
+
+    const fromRotation = (window: string, hold: string): InteractionTree => ({
+      interfaceTurn: 270,
+      ...parseTreeTextWithAspect([
+        'Element subtree:',
+        `Window (Main), 0x1, ${window}`,
+        `StaticText, 0x2, ${hold}, identifier: 'gesture.hold', label: 'Hold me'`,
+      ].join('\n')),
+    })
+    const transient = fromRotation('{{-6.2, 42.0}, {924.3, 266.6}}', '{{83.3, 95.2}, {711.8, 39.8}}')
+    const settled = fromRotation('{{0.0, 0.0}, {874.0, 402.0}}', '{{82.0, 88.3}, {710.0, 64.0}}')
+
+    function rotationClock() {
+      let now = 0
+      const sleep = vi.fn(async (ms: number, signal?: AbortSignal) => {
+        if (signal) {
+          await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
+        } else {
+          now += ms
+        }
+      })
+      return { now: () => now, sleep }
+    }
+
+    it.each(['native', 'agent-device'])('returns settled geometry after rotating with the %s tree source', async (uiTreeSource) => {
+      const clock = rotationClock()
+      const h = await setup({ uiTreeSource, treeRotationClock: clock })
+      const source = uiTreeSource === 'native' ? h.readNative : h.snapshot
+      source.mockResolvedValueOnce(transient).mockResolvedValueOnce(settled)
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('input:rotate', { orientation: 'landscape' })
+        expect(await h.query('after-rotate')).toMatchObject({ type: 'ui:tree:response', ...settled })
+        expect(source).toHaveBeenCalledTimes(2)
+        expect(clock.now()).toBeGreaterThan(0)
+      } finally { h.agent.disconnect() }
+    })
+
+    it('returns the last small-window tree by the rotation deadline', async () => {
+      const clock = rotationClock()
+      const h = await setup({ treeRotationClock: clock })
+      const warn = vi.spyOn(console, 'warn')
+      h.readNative.mockResolvedValueOnce(transient).mockResolvedValue({
+        ...settled, aspect: 300 / 500,
+      })
+      try {
+        h.emit('input:rotate', { orientation: 'landscape' })
+        expect(await h.query('small-window')).toMatchObject({ type: 'ui:tree:response', aspect: 300 / 500 })
+        expect(clock.now()).toBe(900)
+        expect(h.readNative.mock.calls.length).toBeGreaterThan(1)
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('returning the last window geometry'))
+      } finally { h.agent.disconnect() }
+    })
+
+    it('keeps reading the selected source after a transient rotation retry error', async () => {
+      const h = await setup({ uiTreeSource: 'agent-device', treeRotationClock: rotationClock() })
+      h.snapshot.mockResolvedValueOnce(transient).mockRejectedValueOnce(new Error('window replaced')).mockResolvedValueOnce(settled)
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('input:rotate', { orientation: 'landscape' })
+        expect(await h.query('rotate-retry')).toMatchObject({ type: 'ui:tree:response', ...settled })
+        expect(h.snapshot).toHaveBeenCalledTimes(3)
+        expect(h.readNative).not.toHaveBeenCalled()
+      } finally { h.agent.disconnect() }
+    })
+
+    it('does not let shutdown overtake a newer boot while backend cleanup drains', async () => {
+      const h = await setup({ uiTreeSource: 'agent-device' })
+      let finish!: () => void
+      h.stop.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        await h.query('bound')
+        h.emit('device:shutdown', { deviceId: 'dev-1' }, 'old-shutdown')
+        await vi.waitFor(() => expect(h.stop).toHaveBeenCalledTimes(1))
+        h.emit('interaction:holder', { mcp: false })
+        h.emit('device:boot', { deviceId: 'dev-1' }, 'new-boot')
+        // A new boot may also wait on the old backend. Advance its generation before allowing cleanup to resolve.
+        await vi.waitFor(() => expect(h.simctl.listDevices).toHaveBeenCalledTimes(2))
+        finish()
+        expect(await h.reply('old-shutdown')).toMatchObject({ type: 'device:shutdown-error', message: expect.stringContaining('superseded') })
+        expect(await h.reply('new-boot')).toMatchObject({ type: 'device:ready' })
+        expect(h.simctl.shutdown).not.toHaveBeenCalled()
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it('ignores a late launch from a released holder before publishing or binding its app', async () => {
+      const h = await setup({ interactionBackend: 'agent-device' })
+      let finish!: (pid: number) => void
+      vi.mocked(h.simctl.launchApp).mockReturnValueOnce(new Promise<number>(resolve => { finish = resolve }))
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.old.app' }, 'old-launch')
+        await vi.waitFor(() => expect(h.simctl.launchApp).toHaveBeenCalledWith('dev-1', 'com.old.app', undefined))
+        h.emit('interaction:holder', { mcp: false })
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.new.app' }, 'new-launch')
+        expect(await h.reply('new-launch')).toMatchObject({ type: 'app:launch-done' })
+        finish(1)
+        expect(await h.reply('old-launch')).toMatchObject({ type: 'app:launch-error' })
+        expect(h.internals.lastBundleIds.get('dev-1')).toBe('com.new.app')
+        expect(h.bind).toHaveBeenCalledTimes(1)
+      } finally { finish(1); h.agent.disconnect() }
+    })
+
+    it.each(['network', 'observer'] as const)('keeps the new observer target when the old launch is held in %s setup', async stage => {
+      const h = await setup({ interactionBackend: 'agent-device' })
+      let finish!: () => void
+      const parked = new Promise<void>(resolve => { finish = resolve })
+      const targets: string[] = []
+      const network = vi.spyOn(h.internals.network, 'target').mockImplementation((_deviceId, bundleId) => {
+        if (stage === 'network' && bundleId === 'com.old.app') return parked
+        return Promise.resolve()
+      })
+      const write = vi.mocked(h.simctl.setSimulatorEnv).mockImplementation(async (_device, key, value) => {
+        if (key !== 'TAPFLOW_OBSERVE_BUNDLE') return
+        if (stage === 'observer' && value === 'com.old.app') await parked
+        targets.push(value)
+      })
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.old.app' }, 'old-setup')
+        await vi.waitFor(() => stage === 'observer'
+          ? expect(write).toHaveBeenCalledWith('dev-1', 'TAPFLOW_OBSERVE_BUNDLE', 'com.old.app')
+          : expect(network).toHaveBeenCalledWith('dev-1', 'com.old.app'))
+        h.emit('interaction:holder', { mcp: false })
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.new.app' }, 'new-setup')
+        // Give an unqueued launch a turn to start its observer write before letting the old write finish.
+        await new Promise<void>(resolve => setImmediate(resolve))
+        finish()
+        expect(await h.reply('new-setup')).toMatchObject({ type: 'app:launch-done' })
+        expect(await h.reply('old-setup')).toMatchObject({ type: 'app:launch-error', message: expect.stringContaining('superseded') })
+        expect(targets).toEqual(stage === 'network' ? ['com.new.app'] : ['com.old.app', 'com.new.app'])
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it('rechecks the launch after binding if the holder leaves in the meantime', async () => {
+      const h = await setup({ interactionBackend: 'agent-device' })
+      let finish!: () => void
+      h.bind.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.old.app' }, 'late-bind')
+        await vi.waitFor(() => expect(h.bind).toHaveBeenCalledTimes(1))
+        h.emit('interaction:holder', { mcp: false })
+        finish()
+        expect(await h.reply('late-bind')).toMatchObject({ type: 'app:launch-error' })
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it('does not let shutdown overtake a newer boot while restoring accessibility', async () => {
+      const h = await setup({})
+      const { appAccessibility } = h.agent as unknown as { appAccessibility: { restore(deviceId: string): Promise<void> } }
+      let finish!: () => void
+      const restore = vi.spyOn(appAccessibility, 'restore').mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+      try {
+        h.emit('device:shutdown', { deviceId: 'dev-1' }, 'old-shutdown')
+        await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(1))
+        h.emit('device:boot', { deviceId: 'dev-1' }, 'new-boot')
+        await vi.waitFor(() => expect(h.simctl.listDevices).toHaveBeenCalledTimes(2))
+        finish()
+        expect(await h.reply('old-shutdown')).toMatchObject({ type: 'device:shutdown-error', message: expect.stringContaining('superseded') })
+        expect(await h.reply('new-boot')).toMatchObject({ type: 'device:ready' })
+        expect(h.simctl.shutdown).not.toHaveBeenCalled()
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it.each(['success', 'failure'] as const)('fences deferred simctl shutdown %s after a newer boot is ready', async outcome => {
+      const h = await setup({})
+      let finish!: () => void
+      vi.mocked(h.simctl.shutdown).mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+        finish = () => outcome === 'success' ? resolve() : reject(new Error('old shutdown failed'))
+      }))
+      try {
+        h.emit('device:shutdown', { deviceId: 'dev-1' }, 'deferred-shutdown')
+        await vi.waitFor(() => expect(h.simctl.shutdown).toHaveBeenCalledWith('dev-1'))
+        h.emit('device:boot', { deviceId: 'dev-1' }, 'replacement-ready')
+        expect(await h.reply('replacement-ready')).toMatchObject({ type: 'device:ready' })
+        finish()
+        expect(await h.reply('deferred-shutdown')).toMatchObject({ type: 'device:shutdown-error', message: expect.stringContaining('superseded') })
+        expect(h.internals.ownedDevices.has('dev-1')).toBe(true)
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it.each([
+      { outcome: 'done', timing: 'after' },
+      { outcome: 'error', timing: 'after' },
+      { outcome: 'done', timing: 'before' },
+    ] as const)('delivers shutdown $outcome when simctl settles $timing the same-session rebind', async ({ outcome, timing }) => {
+      const h = await setup({ reconnectDelays: [0] })
+      const browser = new WebSocket(`ws://localhost:${port}`)
+      let finishShutdown!: () => void
+      vi.mocked(h.simctl.shutdown).mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+        finishShutdown = () => outcome === 'done' ? resolve() : reject(new Error('simulator busy'))
+      }))
+      let finishList: (() => void) | undefined
+      try {
+        await waitForOpen(browser)
+        const sessionId = h.agent.sessionId!
+        browser.send(JSON.stringify({ type: 'session:start', sessionId, clientKind: 'dashboard' }))
+        await waitForType(browser, 'session:joined')
+        browser.send(JSON.stringify({
+          type: 'device:shutdown', sessionId, requestId: 'rebound-shutdown', payload: { deviceId: 'dev-1' },
+        }))
+        await vi.waitFor(() => expect(h.simctl.shutdown).toHaveBeenCalledWith('dev-1'))
+        const oldSocket = h.internals.ws
+        if (timing === 'before') {
+          const devices = await h.simctl.listDevices()
+          vi.mocked(h.simctl.listDevices).mockReturnValueOnce(new Promise(resolve => {
+            finishList = () => resolve(devices)
+          }))
+        }
+        oldSocket.terminate()
+        await waitForType(browser, 'session:agent-away')
+        if (timing === 'before') {
+          finishShutdown()
+          await new Promise<void>(resolve => setImmediate(resolve))
+          finishList?.()
+        }
+        expect(await waitForType(browser, 'session:rebound')).toMatchObject({ sessionId })
+        await vi.waitFor(() => expect(h.internals.ws?.readyState).toBe(WebSocket.OPEN))
+        expect(h.internals.ws).not.toBe(oldSocket)
+        if (timing === 'after') finishShutdown()
+        const reply = await waitForTypeOrNull(browser, `device:shutdown-${outcome}`, 1200)
+        expect(reply).toMatchObject({ sessionId, requestId: 'rebound-shutdown',
+          ...(outcome === 'error' ? { message: expect.stringContaining('simulator busy') } : { payload: { deviceId: 'dev-1' } }),
+        })
+      } finally {
+        finishList?.()
+        finishShutdown()
+        h.agent.disconnect()
+        browser.close()
+      }
+    })
+
+    it('keeps the installed app as the observer target after an older launch write', async () => {
+      const h = await setup({ interactionBackend: 'agent-device' })
+      let finish!: () => void
+      const parked = new Promise<void>(resolve => { finish = resolve })
+      const targets: string[] = []
+      const write = vi.mocked(h.simctl.setSimulatorEnv).mockImplementation(async (_device, key, value) => {
+        if (key !== 'TAPFLOW_OBSERVE_BUNDLE') return
+        if (value === 'com.old.app') await parked
+        targets.push(value)
+      })
+      const install = vi.spyOn(h.internals, 'installBuild').mockResolvedValue()
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        h.emit('app:launch', { bundleId: 'com.old.app' }, 'old-setup')
+        await vi.waitFor(() => expect(write).toHaveBeenCalledWith('dev-1', 'TAPFLOW_OBSERVE_BUNDLE', 'com.old.app'))
+        h.emit('interaction:holder', { mcp: false })
+        h.emit('app:install', { bundleId: 'com.new.app', filePath: '/test/App.app' }, 'install-next')
+        expect(install).toHaveBeenCalledOnce()
+        await new Promise<void>(resolve => setImmediate(resolve))
+        finish()
+        expect(await h.reply('install-next')).toMatchObject({ type: 'app:install-done' })
+        expect(await h.reply('old-setup')).toMatchObject({ type: 'app:launch-error' })
+        expect(targets).toEqual(['com.old.app', 'com.new.app'])
+        expect(h.internals.lastBundleIds.get('dev-1')).toBe('com.new.app')
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it('names the installed app for the observer after the MCP holder leaves', async () => {
+      const h = await setup({ interactionBackend: 'agent-device' })
+      let finish!: () => void
+      const parked = new Promise<void>(resolve => { finish = resolve })
+      const install = vi.spyOn(h.internals, 'installBuild').mockReturnValueOnce(parked)
+      try {
+        h.emit('interaction:holder', { mcp: true })
+        await vi.waitFor(() => expect(h.start).toHaveBeenCalledTimes(1))
+        h.emit('app:install', { bundleId: 'com.new.app', filePath: '/test/App.app' }, 'released-install')
+        expect(install).toHaveBeenCalledOnce()
+        h.emit('interaction:holder', { mcp: false })
+        await vi.waitFor(() => expect(h.stop).toHaveBeenCalledTimes(1))
+        finish()
+        expect(await h.reply('released-install')).toMatchObject({ type: 'app:install-done' })
+        expect(h.simctl.setSimulatorEnv).toHaveBeenCalledWith('dev-1', 'TAPFLOW_OBSERVE_BUNDLE', 'com.new.app')
+        expect(h.internals.lastBundleIds.get('dev-1')).toBe('com.new.app')
+      } finally { finish(); h.agent.disconnect() }
+    })
+
+    it('returns the last tree when a retry is still in flight at the deadline', async () => {
+      const clock = rotationClock()
+      const tick = clock.sleep.getMockImplementation()!
+      let expire: (() => void) | undefined
+      clock.sleep.mockImplementation((ms, signal) => signal
+        ? new Promise((resolve) => { expire = resolve })
+        : tick(ms))
+      const h = await setup({ treeRotationClock: clock })
+      let finish!: (tree: InteractionTree) => void
+      h.readNative.mockResolvedValueOnce(transient).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+      try {
+        h.emit('input:rotate', { orientation: 'landscape' })
+        const reply = h.query('retry-deadline')
+        await vi.waitFor(() => expect(h.readNative).toHaveBeenCalledTimes(2))
+        expire?.()
+        expect(await reply).toMatchObject({ type: 'ui:tree:response', ...transient })
+      } finally {
+        finish?.(settled)
+        h.agent.disconnect()
+      }
+    })
+
+    it('reads an ordinary tree once without reading the rotation clock or sleeping', async () => {
+      const clock = rotationClock()
+      const now = vi.spyOn(clock, 'now')
+      const h = await setup({ treeRotationClock: clock })
+      try {
+        expect(await h.query('ordinary')).toMatchObject({ type: 'ui:tree:response', ...nativeTree })
+        expect(h.readNative).toHaveBeenCalledTimes(1)
+        expect(now).toHaveBeenCalledTimes(0)
+        expect(clock.sleep).toHaveBeenCalledTimes(0)
+      } finally { h.agent.disconnect() }
     })
   })
 
@@ -5089,7 +5525,11 @@ describe('IOSAgent', () => {
           expect((await waitForType(browser, `${req}-done`))['requestId']).toBe('con-B')
 
           release!()
-          expect((await waitForType(browser, `${req}-done`))['requestId']).toBe('con-A')
+          // A newer launch supersedes the old target. Its failure must still answer the old request's id.
+          const superseded = req === 'app:launch'
+          const first = await waitForType(browser, `${req}-${superseded ? 'error' : 'done'}`)
+          expect(first['requestId']).toBe('con-A')
+          if (superseded) expect(first['message']).toContain('superseded')
 
           agent.disconnect(); browser.close()
         })

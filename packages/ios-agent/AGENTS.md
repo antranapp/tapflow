@@ -25,6 +25,43 @@ It also takes **one** simulator off the network and puts it back (#607), which o
 
 ## HOW
 
+### MCP interaction backend
+
+Set `TAPFLOW_INTERACTION_IOS=agent-device` on the agent Mac to opt in. A browser always uses native input.
+Single-panel simulator MCP holders can use the CLI after its device doctor passes. Tapflow launches the app and
+agent-device opens its session without `--relaunch` because 0.21.41 refuses input and snapshots before binding.
+Settings kept the PID simctl started. Each call pins the UDID, input uses current-interface points, and the
+viewport comes from the snapshot. A timed swipe uses `gesture pan`. That verb rejects
+`--no-post-gesture-stabilization` in 0.21.41. Warming the XCTest runner during boot avoids the spike's 10.87 s
+first pan. On iOS 18.6, plain `close` released the
+session while its XCTest runner still answered to the same PID 6.7 s later. Each backend now uses a private
+daemon state directory. It sends `close` followed by `daemon stop --clean` to retire its XCTest runner and
+claims. The CLI waits for that cleanup on graceful shutdown.
+
+Set `TAPFLOW_UI_TREE_IOS=agent-device` to read MCP trees through agent-device, or `input` to follow the
+selected input backend when it supports snapshots. The default is `native`. When input and tree both use
+agent-device they share the private session. Tree-only sessions use the same teardown. Browser and flow-runner
+trees, reachability checks, and app-observer reads keep their existing paths.
+
+Boot and the first external tree binding retire a native tree runner left by an earlier holder. An attached
+runner has a cost even between queries. A missing CLI, capability or failed initial bind selects the native
+tree. Once bound, a snapshot failure is returned to the caller. A fallback at that point would attach a second
+runner. The snapshot frames use current-interface points and carry the existing turn into the touch framebuffer.
+
+For the first native coordinate tap after a launch, wait for the expected screen or target in the UI tree.
+On iOS 18.6, a 55 ms `input:done` still landed on Home 171 ms after launch acknowledgement and almost six
+seconds after external cleanup. The native-to-native control also hit Home on an immediate tap. A PID and a
+ready touch helper cannot tell when the app's window takes input. The same-simulator rerun opened List on the
+first tap once the runner confirmed Form.
+
+The agent sends typed text through stdin as one `type` step in `batch --steps-file /dev/stdin`. In agent-device
+0.21.41, standalone `type` rejects `--text-stdin`, and `fill` replaces existing text. The batch preserves append
+behavior while keeping the value out of the CLI's arguments and temporary files. The agent suppresses batch
+error detail because the CLI can echo the value. XCTest may still include typed text in its platform diagnostics.
+
+On the reserved iPhone 16 Pro (iOS 18.6), MCP tab taps took 52/53 ms native and 1,142/880 ms via agent-device.
+Both displayed `Tapflow 한글 QA` in a SwiftUI text field, with type acknowledgements at 997 and 1,695 ms.
+
 - Assume macOS only. Throw a clear error on non-macOS environments.
 - Wrap all xcrun/simctl calls in dedicated functions so they can be swapped with mocks in tests.
 - Capture frames via SimulatorKit IOSurface and stream H.264 (default) or JPEG frames as WebSocket binary messages (≤30 fps).
@@ -382,8 +419,8 @@ The iOS UI tree comes from a resident **XCUITest runner** that runs *inside* the
 - **One runner per simulator, on a port the runner picks.** The host passes `TEST_RUNNER_TAPFLOW_TREE_PORT=0` and `TEST_RUNNER_TAPFLOW_TREE_TOKEN` (xcodebuild strips the prefix; without it nothing arrives). The runner prints `TAPFLOW_TREE_READY port=<n>` once it is listening, and the host reads that line from xcodebuild's stdout (so no `-quiet`, and the pipe is drained for the runner's life), then requires `/health` to answer with its token. A fixed port let a runner that lost its port still look ready, while another simulator's runner answered every request: measured, not theoretical.
 - `XCUITreeReader.ts` builds the runner (`build-for-testing`, cached under `xctest-runner/build/`, gitignored) and rebuilds when `build/tapflow-runner.stamp` no longer matches the runner sources, the checked-in project and `xcodebuild -version`. It launches one runner per device (`test-without-building`, resident), then fetches `/tree` from that device's port. Faults on one device (a refused read, a start that never answered) drop only that device's runner. `xcuiTree.ts` parses the debugDescription text into the unified schema — kept a **pure function** so it stays unit-testable against the `xcuiTree.test.ts` fixture (Open Q9: a future Xcode format change fails there).
 - Queries by bundleId: the reader needs the foreground app's bundleId, tracked in `IOSAgent.lastBundleIds` on `app:launch` and on a successful `app:install` (a person may open the app from its home-screen icon rather than with Launch) — deliberately outside `DeviceState`, so it survives a relay reconnect that rebuilds that map. `readUITree` throws an actionable `PlatformError` if no app has been launched — never a silent empty tree.
-- Frames: debugDescription frames are points; the parser normalizes them 0-1 against the `Window` frame (same coordinate space as the touch path).
-- Lifecycle: started when an automation client (flow runner, MCP) boots the device, and kept until a person boots it (`unkeep`); otherwise on the first UI-tree or reach query, and **released once no request has been in flight for 30 s** (`RUNNER_IDLE_MS`, counted from the last request in flight, so a Match or Verify replay is not cut off). A recorded person's boot does not warm it: their keyboard and field reads come from the app observer below. **An attached runner costs the app, not only memory**: measured on Food Truck (iOS 26.5), the app lagged visibly with the runner attached and no query running, and was smooth with it gone; each `/keyboard` query also held the app 70–155 ms. Before anything new keeps it attached during a person's session, read [capture-lag-attached-runner.md](../../contributing/capture-lag-attached-runner.md). The memory was written here as about 650 MB per device; measured 2026-11-08 on iOS 26.4–26.5 it was 66–269 MB for the runner plus 46–92 MB for its xcodebuild (RSS). Killed on that device's shutdown, before an erase boot, and for every device on disconnect. `/keyboard` and `/field` stay in the runner for an agent's own checks; the agent no longer asks them.
+- Frames: debugDescription frames are points. The parser normalizes them 0–1 against the first `Window` frame and reports the app-interface turn into the touch framebuffer. On iOS 18.6, a read started 2 ms after the rotation reply used an animating 924.3 × 266.6-point window. A read started at 252 ms used the settled 874 × 402 points. The agent lets the animation run for 350 ms after reporting a turn before reading either selected tree source. If the tree aspect still differs from the known full screen, it retries within a 900 ms budget and returns the last tree with a log entry. A smaller app window can legitimately miss the aspect check, so the deadline is part of the response contract. Regular reads take the direct path.
+- Lifecycle: started when an automation client (flow runner, MCP) with a native tree boots the device, and kept until a person boots it (`unkeep`); otherwise on the first native UI-tree or reach query, and **released once no request has been in flight for 30 s** (`RUNNER_IDLE_MS`, counted from the last request in flight, so a Match or Verify replay is not cut off). A recorded person's boot does not warm it: their keyboard and field reads come from the app observer below. **An attached runner costs the app, not only memory**: measured on Food Truck (iOS 26.5), the app lagged visibly with the runner attached and no query running, and was smooth with it gone; each `/keyboard` query also held the app 70–155 ms. Before anything new keeps it attached during a person's session, read [capture-lag-attached-runner.md](../../contributing/capture-lag-attached-runner.md). The memory was written here as about 650 MB per device; measured 2026-11-08 on iOS 26.4–26.5 it was 66–269 MB for the runner plus 46–92 MB for its xcodebuild (RSS). Killed on that device's shutdown, before an erase boot, and for every device on disconnect. `/keyboard` and `/field` stay in the runner for an agent's own checks; the agent no longer asks them.
 - `enabled`: debugDescription does not expose it, so elements default to `enabled: true`. If fidelity needs it, switch to the private snapshot API (plan Open Q9).
 - `secure` / `focused` (Flow Capture, #1125): `secure` is `type === 'SecureTextField'`, stated `true` or `false` on **every** input so that an input without it means "unknown" to a consumer deciding whether typed text may be written down. `focused` comes from `Keyboard Focused` in the line's **trailing flags only** — the whole line would match a quoted label containing those words — and only on an input: a tab prints `Selected, Focused` and is not where typing goes. Measured on iOS 26.5 / Xcode 26.6 and iOS 27.0 / Xcode 27.1, UIKit and SwiftUI alike: `SecureTextField, …, placeholderValue: 'Password', value: •••, Keyboard Focused`.
 

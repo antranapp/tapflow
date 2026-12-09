@@ -214,9 +214,8 @@ describe('browser-inbound routing matches the protocol union', () => {
     // 32 with `app:log:run`, which shares the app-log block.
     expect(forwarded.size).toBe(32)
     const sends = (relaySrc.match(/browserSocket\.send\(JSON\.stringify\(raw\)\)/g) ?? []).length
-    // 7 single-label blocks + the 15-label block + owner-gated and app-log blocks, the app-log block's two: a launch's
-    // stream and a watch's.
-    expect(sends).toBe(11)
+    // Shutdown done and error share one forward site. App logs still have two, for the launch stream and the watch.
+    expect(sends).toBe(10)
   })
 
   it('forwards an agent\'s boot error as it arrived, less only the relay-owned reason', () => {
@@ -406,6 +405,7 @@ describe('browser-inbound routing matches the protocol union', () => {
       'stream:request-idr': 'sessionId',
       'network:request-state': 'sessionId',
       'device:shutdown': 'payload requestId? sessionId',
+      'interaction:holder': 'payload sessionId',
       'app:install': 'payload requestId sessionId',
       'app:launch': 'payload requestId sessionId',
       'screenshot:request': 'format requestId sessionId',

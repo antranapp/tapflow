@@ -9,9 +9,14 @@ export interface AgentConnectOpts {
   lean?: boolean
 }
 
+export interface ConnectedAgent {
+  disconnect(): void
+  waitForDisconnect?(): Promise<void>
+}
+
 interface AgentRegistryOpts {
   canRun?: () => boolean
-  connect?: (relayUrl: string, opts?: AgentConnectOpts) => Promise<{ disconnect(): void }>
+  connect?: (relayUrl: string, opts?: AgentConnectOpts) => Promise<ConnectedAgent>
 }
 
 const constructors = new Map<string, DeviceAgentConstructor>()
@@ -40,7 +45,7 @@ export const AgentRegistry = {
     return instances.get(platform)!
   },
 
-  async connect(platform: string, relayUrl: string, opts?: AgentConnectOpts): Promise<{ disconnect(): void }> {
+  async connect(platform: string, relayUrl: string, opts?: AgentConnectOpts): Promise<ConnectedAgent> {
     const hook = registryOpts.get(platform)?.connect
     if (!hook) {
       throw new PlatformError(`No connect handler registered for platform: ${platform}`)

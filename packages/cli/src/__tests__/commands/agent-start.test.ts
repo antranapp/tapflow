@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest'
-import type { AgentConnectOpts } from '@tapflowio/agent-core'
+import type { AgentConnectOpts, ConnectedAgent } from '@tapflowio/agent-core'
 
 vi.mock('node:child_process')
 vi.mock('@tapflowio/ios-agent', () => ({ requestAudioPermission: vi.fn(), isAudioSupported: vi.fn(() => true) }))
@@ -30,7 +30,7 @@ function testHasAdb(): boolean {
 class DummyAgent {}
 
 describe('cmdAgentStart', () => {
-  type ConnectHook = (relayUrl: string, opts?: AgentConnectOpts) => Promise<{ disconnect(): void }>
+  type ConnectHook = (relayUrl: string, opts?: AgentConnectOpts) => Promise<ConnectedAgent>
   let iosConnectSpy: Mock<ConnectHook>
   let androidConnectSpy: Mock<ConnectHook>
   let iosDisconnectSpy: Mock<() => void>
@@ -314,6 +314,35 @@ describe('cmdAgentStart', () => {
     expect(() => sigtermHandler?.()).toThrow('process.exit')
     expect(iosDisconnectSpy).toHaveBeenCalled()
     expect(exit).toHaveBeenCalledWith(143)
+  })
+
+  it('waits for interaction cleanup before exiting on SIGTERM', async () => {
+    let sigtermHandler: (() => Promise<void>) | undefined
+    vi.spyOn(process, 'on').mockImplementation((event, handler) => {
+      if (event === 'SIGTERM') sigtermHandler = handler as () => Promise<void>
+      return process
+    })
+    const events: string[] = []
+    let finish!: () => void
+    const cleanup = new Promise<void>((resolve) => { finish = resolve })
+    iosConnectSpy.mockResolvedValue({
+      disconnect: () => { events.push('disconnect') },
+      waitForDisconnect: () => {
+        events.push('wait')
+        return cleanup
+      },
+    })
+    vi.spyOn(process, 'exit').mockImplementation(() => {
+      events.push('exit')
+      throw new Error('process.exit')
+    })
+
+    await cmdAgentStart({ platform: 'ios' })
+    const completion = sigtermHandler?.()
+    expect(events).toEqual(['disconnect', 'wait'])
+    finish()
+    await expect(completion).rejects.toThrow('process.exit')
+    expect(events).toEqual(['disconnect', 'wait', 'exit'])
   })
 
   it('listens for signals before connecting, so a platform already up is stopped while another still connects', async () => {

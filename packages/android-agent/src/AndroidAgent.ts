@@ -15,7 +15,7 @@ import { appliedKeys, compactLaunchOptions, launchOptionsProblem } from '@tapflo
 import fs from 'fs'
 import path from 'path'
 import { tmpdir } from 'os'
-import { createLogger, PlatformError, ValidationError, bootAbandonMessage, BOOT_NO_SESSION_STATE, SHUTDOWN_NO_SESSION_STATE, downloadBuild } from '@tapflowio/agent-core'
+import { InteractionRegistry, streamingGestures, type InputOutcome as InteractionOutcome, type InteractionBackend, type InteractionPoint, type StreamingPinch, type StreamingPointer, createLogger, PlatformError, ValidationError, bootAbandonMessage, BOOT_NO_SESSION_STATE, SHUTDOWN_NO_SESSION_STATE, downloadBuild } from '@tapflowio/agent-core'
 import { outcomeMessage, wireReason, type InputOutcome } from './inputOutcome.js'
 import {
   MAX_CLIPBOARD_BYTES, clipboardByteLength,
@@ -3004,17 +3004,21 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
   // `requestId` joins `seq` as a caller-captured parameter, for the same reason stated above it: state
   // moves under the awaited dispatch, and a correlator read from shared state would answer one input with
   // another's id — #499 rebuilt inside the agent.
-  private async ackInput(state: DeviceState, outcome: InputOutcome, seq: number, requestId: string): Promise<void> {
+  private async ackInput(state: DeviceState, outcome: InputOutcome | InteractionOutcome, seq: number, requestId: string): Promise<void> {
     // Only worth verifying the device when we believe we dispatched: every other outcome already
     // knows why it failed, and asking adb would add a round trip to say the same thing.
-    const resolved: InputOutcome = outcome !== 'delivered'
+    const resolved: InputOutcome | InteractionOutcome = outcome !== 'delivered'
       ? outcome
       : (state.booted || (await this.isBooted(state.deviceId))) ? 'delivered' : 'not-booted'
     if (resolved === 'delivered' && seq === state.bootSeq) state.booted = true // cache the verify
     this.sendMsg(
       resolved === 'delivered'
         ? { type: 'input:done', sessionId: state.sessionId, requestId }
-        : { type: 'input:error', sessionId: state.sessionId, requestId, message: outcomeMessage(resolved), reason: wireReason(resolved) })
+        : { type: 'input:error', sessionId: state.sessionId, requestId, message: resolved === 'channel-starting' ? 'input channel starting'
+          : resolved === 'not-session-owner' ? 'not the session owner'
+          : outcomeMessage(resolved === 'channel-unavailable' ? 'channel-down' : resolved === 'dispatch-failed' ? 'failed' : resolved),
+          reason: resolved === 'channel-unavailable' || resolved === 'dispatch-failed' || resolved === 'channel-starting' ||
+            resolved === 'not-session-owner' ? resolved : wireReason(resolved) })
   }
 
   // A terminal input naming a session this agent holds no state for. `deviceStates` is never
@@ -3239,8 +3243,171 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     await this.adb.setRotation(serial, 0)
   }
 
+  private readonly interactionName = process.env.TAPFLOW_INTERACTION_ANDROID ?? 'native'
+
+  private selectInteraction(state: DeviceState): void {
+    if (this.interactionName === 'native') return
+    // This release registers only the Android native backend.
+    const registry = new InteractionRegistry<DeviceState>()
+    registry.register('native', (device) => this.nativeInteraction(device), { platforms: ['android'] })
+    void registry.resolve('android', 'mcp', this.interactionName, state, (message) => logger.warn(message))
+  }
+
+  private readonly nativeInteractions = new WeakMap<DeviceState, ReturnType<AndroidAgent['createNativeInteraction']>>()
+
+  private nativeInteraction(state: DeviceState): ReturnType<AndroidAgent['createNativeInteraction']> {
+    const existing = this.nativeInteractions.get(state)
+    if (existing) return existing
+    const backend = this.createNativeInteraction(state)
+    this.nativeInteractions.set(state, backend)
+    return backend
+  }
+
+  private createNativeInteraction(state: DeviceState): InteractionBackend & {
+    streaming: StreamingPointer
+    pinchStreaming: StreamingPinch
+    queryUITree: NonNullable<InteractionBackend['queryUITree']>
+  } {
+    const streaming: StreamingPointer = {
+      touchStart: (point, space) => this.startNativeTouch(state, point, space),
+      touchMove: (point, space) => this.moveNativeTouch(state, point, space),
+      touchEnd: (context) => this.endNativeTouch(state, context),
+      touchCancel: () => this.cancelNativeTouch(state),
+    }
+    const serial = () => this.adb.getSerial(state.deviceId)
+    const normalized = (outcome: InputOutcome) => outcome === 'delivered' ? outcome : wireReason(outcome)
+    return {
+      start() {},
+      stop() {},
+      inputState: () => this.pointerControl(state) || state.touchHelper ? 'ready' : 'unavailable',
+      capabilities: new Set(['pinch', 'ui-tree']),
+      streaming,
+      pinchStreaming: {
+        pinchStart: (fingers, space) => this.moveNativePinch(state, { ...fingers, space }, 'start'),
+        pinchMove: (fingers, space) => this.moveNativePinch(state, { ...fingers, space }, 'move'),
+        pinchEnd: async () => {
+          const closed = this.closeGesture(state, 'pinch')
+          const outcome = closed.via === 'none' ? closed.outcome
+            : closed.via === 'helper' ? closed.owner.pinchEnd()
+            : await this.dispatchTo(closed.owner, () => closed.owner.pinchEnd())
+          return normalized(outcome)
+        },
+      },
+      ...streamingGestures(streaming, (ms) => new Promise((resolve) => setTimeout(resolve, ms)), 'frame'),
+      pressKey: async (code, modifiers) => {
+        const device = serial()
+        return device ? normalized(await this.handleKeyInput(device, code, modifiers)) : 'channel-unavailable'
+      },
+      pressButton: async (name) => {
+        const helper = state.touchHelper
+        return helper ? normalized(await helper.pressButton(name)) : 'channel-unavailable'
+      },
+      typeText: async (text) => {
+        const device = serial()
+        if (!device) return 'not-booted'
+        if (text) await this.typeText(device, text)
+        return 'delivered'
+      },
+      queryUITree: async () => {
+        const device = serial()
+        if (!device) throw new PlatformError('No booted device')
+        return this.parseTree(device, await this.adb.dumpUiHierarchy(device))
+      },
+    }
+  }
+
+  private startNativeTouch(state: DeviceState, p: InteractionPoint, space?: 'frame'): void {
+    const { x, y } = this.fromFrame(state, p.x, p.y, space)
+    const g = this.openGesture(state, 'touch')
+    let sent: void | Promise<void> = undefined
+    if (g?.via === 'helper') {
+      g.owner.touchStart(x, y)
+    } else if (g?.via === 'channel') {
+      const { px, py } = this.toDevicePx(state, x, y)
+      state.lastTouchPx = { x: px, y: py }
+      sent = g.owner.touchDown(0, px, py)
+      this.fire(sent)
+    }
+    // After the down is sent: what it hit is asked off the touch's path, once the down has reached the device — a
+    // down queued behind a held up (`TouchWatch.heldUp`) would otherwise be asked about the screen before that up.
+    // Not on the adb fallback (`helper`), which plays the whole gesture once its end arrives, so the down's time is
+    // not when the app saw it.
+    if (g?.via === 'channel') this.touchWatches.get(state.deviceId)?.down(x, y, state.rotation ? toNaturalPoint(state.rotation, x, y) : { x, y }, sent || undefined)
+  }
+
+  private moveNativeTouch(state: DeviceState, p: InteractionPoint, space?: 'frame'): void {
+    const { x, y } = this.fromFrame(state, p.x, p.y, space)
+    // A move with no gesture behind it — or one whose backend has since been replaced — is not the
+    // gesture the tester made. Dropped, as iOS drops it.
+    const g = this.gestureOwner(state, 'touch')
+    if (g) this.touchWatches.get(state.deviceId)?.move(x, y)
+    if (g?.via === 'helper') {
+      g.owner.touchMove(x, y)
+    } else if (g?.via === 'channel') {
+      const { px, py } = this.toDevicePx(state, x, y)
+      state.lastTouchPx = { x: px, y: py }
+      this.fire(g.owner.touchMove(0, px, py))
+    }
+  }
+
+  private async endNativeTouch(state: DeviceState, context?: { requestId: string; machine?: boolean }): Promise<InteractionOutcome> {
+    const closed = this.closeGesture(state, 'touch')
+    const watch = this.touchWatches.get(state.deviceId)
+    // A machine's tap (the relay's mark) observed on the gRPC channel: its up waits in the channel's queue for its
+    // down's hit, which it otherwise always beats (`TouchWatch.heldUp`). A person's tap is never held.
+    const owner = closed.via === 'channel' ? closed.owner : undefined
+    const held = owner?.holdUntil && context?.machine === true ? watch?.heldUp() : undefined
+    if (closed.via === 'none') watch?.cancel()
+    else if (context) watch?.up(state.sessionId, context.requestId, held)
+    const { x: upX, y: upY } = state.lastTouchPx
+    // terminal of a tap/swipe → ack the gesture, on what the dispatch actually reported
+    const outcome = closed.via === 'none' ? closed.outcome
+      : closed.via === 'helper' ? await closed.owner.touchEnd()
+      : await this.dispatchTo(closed.owner, () => {
+        // In the same turn as the up, so a down sent while it waits queues behind it.
+        if (held) closed.owner.holdUntil?.(held)
+        return closed.owner.touchUp(0, upX, upY)
+      })
+    // A held up can outlive its channel (a stream restart replaces the client mid-wait): the pointer stays down on
+    // the emulator, which outlives the client, so the channel that serves now lets it go (design review). An up
+    // the old channel did deliver makes this a second, unmatched up, which is harmless (as in `closeGesture`).
+    const now = held && owner ? this.pointerControl(state) : null
+    if (now && now !== owner) this.fire(now.touchUp(0, upX, upY))
+    return outcome === 'delivered' ? outcome : wireReason(outcome)
+  }
+
+  private cancelNativeTouch(state: DeviceState): void {
+    const { x, y } = state.lastTouchPx
+    this.touchWatches.get(state.deviceId)?.cancel()
+    const closed = this.closeGesture(state, 'touch', (pc) => pc.touchCancel(0, x, y))
+    if (closed.via === 'helper') closed.owner.touchCancel()
+    else if (closed.via === 'channel') {
+      const owner = closed.owner
+      void this.dispatchTo(owner, () => owner.touchCancel(0, x, y))
+    }
+  }
+
+  private moveNativePinch(state: DeviceState, p: InputPinchStart['payload'], phase: 'start' | 'move'): void {
+    const f0 = this.fromFrame(state, p.f0.x, p.f0.y, p.space)
+    const f1 = this.fromFrame(state, p.f1.x, p.f1.y, p.space)
+    const gesture = phase === 'start' ? this.openGesture(state, 'pinch') : this.gestureOwner(state, 'pinch')
+    if (gesture?.via === 'helper') {
+      if (phase === 'start') gesture.owner.pinchStart(f0.x, f0.y, f1.x, f1.y)
+      else gesture.owner.pinchMove(f0.x, f0.y, f1.x, f1.y)
+    } else if (gesture?.via === 'channel') {
+      const { px: px1, py: py1 } = this.toDevicePx(state, f0.x, f0.y)
+      const { px: px2, py: py2 } = this.toDevicePx(state, f1.x, f1.y)
+      this.fire(phase === 'start' ? gesture.owner.pinchStart(px1, py1, px2, py2) : gesture.owner.pinchMove(px1, py1, px2, py2))
+    }
+  }
+
   private handleRelayMessage(msg: { type: string; sessionId: string; requestId?: string; payload?: unknown }): void {
     switch (msg.type) {
+      case 'interaction:holder': {
+        const state = this.deviceStates.get(msg.sessionId)
+        if (state && (msg.payload as { mcp?: boolean }).mcp === true) this.selectInteraction(state)
+        break
+      }
       case 'device:boot': {
         const { attachRunning, deviceId, resetMode, secureContext, external, runReset, observed, touchObservations } = msg.payload as { attachRunning?: boolean; deviceId: string; resetMode?: 'app-only' | 'full-erase'; secureContext?: boolean; external?: boolean; runReset?: RunResetRequest; observed?: boolean; touchObservations?: boolean }
         this.handleDeviceBoot(msg.sessionId, deviceId, resetMode === 'full-erase', { secureContext: !!secureContext, external: !!external }, msg.requestId, runReset, observed === true && touchObservations === true, attachRunning === true)
@@ -3404,41 +3571,15 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       case 'input:touch:start': {
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) break
-        const p = msg.payload as InputTouchStart['payload']
-        const { x, y } = this.fromFrame(state, p.x, p.y, p.space)
-        const g = this.openGesture(state, 'touch')
-        let sent: void | Promise<void> = undefined
-        if (g?.via === 'helper') {
-          g.owner.touchStart(x, y)
-        } else if (g?.via === 'channel') {
-          const { px, py } = this.toDevicePx(state, x, y)
-          state.lastTouchPx = { x: px, y: py }
-          sent = g.owner.touchDown(0, px, py)
-          this.fire(sent)
-        }
-        // After the down is sent: what it hit is asked off the touch's path, once the down has reached the device — a
-        // down queued behind a held up (`TouchWatch.heldUp`) would otherwise be asked about the screen before that up.
-        // Not on the adb fallback (`helper`), which plays the whole gesture once its end arrives, so the down's time is
-        // not when the app saw it.
-        if (g?.via === 'channel') this.touchWatches.get(state.deviceId)?.down(x, y, state.rotation ? toNaturalPoint(state.rotation, x, y) : { x, y }, sent || undefined)
+        const point = msg.payload as InputTouchStart['payload']
+        this.nativeInteraction(state).streaming.touchStart(point, point.space)
         break
       }
       case 'input:touch:move': {
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) break
-        const p = msg.payload as InputTouchStart['payload']
-        const { x, y } = this.fromFrame(state, p.x, p.y, p.space)
-        // A move with no gesture behind it — or one whose backend has since been replaced — is not the
-        // gesture the tester made. Dropped, as iOS drops it.
-        const g = this.gestureOwner(state, 'touch')
-        if (g) this.touchWatches.get(state.deviceId)?.move(x, y)
-        if (g?.via === 'helper') {
-          g.owner.touchMove(x, y)
-        } else if (g?.via === 'channel') {
-          const { px, py } = this.toDevicePx(state, x, y)
-          state.lastTouchPx = { x: px, y: py }
-          this.fire(g.owner.touchMove(0, px, py))
-        }
+        const point = msg.payload as InputTouchStart['payload']
+        this.nativeInteraction(state).streaming.touchMove(point, point.space)
         break
       }
       case 'input:touch:end': {
@@ -3446,32 +3587,10 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         if (requestId === null) break
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) { this.ackNoSession(msg.sessionId, requestId); break }
-        const closed = this.closeGesture(state, 'touch')
-        const watch = this.touchWatches.get(state.deviceId)
-        // A machine's tap (the relay's mark) observed on the gRPC channel: its up waits in the channel's queue for its
-        // down's hit, which it otherwise always beats (`TouchWatch.heldUp`). A person's tap is never held.
-        const owner = closed.via === 'channel' ? closed.owner : undefined
-        const held = owner?.holdUntil && (msg as { machine?: unknown }).machine === true ? watch?.heldUp() : undefined
-        if (closed.via === 'none') watch?.cancel()
-        else watch?.up(msg.sessionId, requestId, held)
         const seq = state.bootSeq
-        const { x: upX, y: upY } = state.lastTouchPx
-        // terminal of a tap/swipe → ack the gesture, on what the dispatch actually reported
-        void (async () => {
-          const outcome = closed.via === 'none' ? closed.outcome
-            : closed.via === 'helper' ? await closed.owner.touchEnd()
-            : await this.dispatchTo(closed.owner, () => {
-              // In the same turn as the up, so a down sent while it waits queues behind it.
-              if (held) closed.owner.holdUntil?.(held)
-              return closed.owner.touchUp(0, upX, upY)
-            })
-          // A held up can outlive its channel (a stream restart replaces the client mid-wait): the pointer stays down on
-          // the emulator, which outlives the client, so the channel that serves now lets it go (design review). An up
-          // the old channel did deliver makes this a second, unmatched up, which is harmless (as in `closeGesture`).
-          const now = held && owner ? this.pointerControl(state) : null
-          if (now && now !== owner) this.fire(now.touchUp(0, upX, upY))
-          await this.ackInput(state, outcome, seq, requestId)
-        })().catch((e) => logger.error('input:touch:end ack failed:', e))
+        void Promise.resolve(this.nativeInteraction(state).streaming.touchEnd({ requestId, machine: (msg as { machine?: unknown }).machine === true }))
+          .then((outcome) => this.ackInput(state, outcome, seq, requestId))
+          .catch((e) => logger.error('input:touch:end ack failed:', e))
         break
       }
       // A client leaving mid-gesture (#1115). Closed through `closeGesture` like an end — the record goes now, before
@@ -3479,47 +3598,21 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       // completed. No ack: the client is leaving, and that end is answered.
       case 'input:touch:cancel': {
         const state = this.deviceStates.get(msg.sessionId)
-        if (!state) break
-        const { x, y } = state.lastTouchPx
-        this.touchWatches.get(state.deviceId)?.cancel()
-        const closed = this.closeGesture(state, 'touch', (pc) => pc.touchCancel(0, x, y))
-        if (closed.via === 'helper') closed.owner.touchCancel()
-        else if (closed.via === 'channel') {
-          const owner = closed.owner
-          void this.dispatchTo(owner, () => owner.touchCancel(0, x, y))
-        }
+        if (state) this.nativeInteraction(state).streaming.touchCancel()
         break
       }
       case 'input:pinch:start': {
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) break
         const p = msg.payload as InputPinchStart['payload']
-        const f0 = this.fromFrame(state, p.f0.x, p.f0.y, p.space)
-        const f1 = this.fromFrame(state, p.f1.x, p.f1.y, p.space)
-        const g = this.openGesture(state, 'pinch')
-        if (g?.via === 'helper') {
-          g.owner.pinchStart(f0.x, f0.y, f1.x, f1.y)
-        } else if (g?.via === 'channel') {
-          const { px: px1, py: py1 } = this.toDevicePx(state, f0.x, f0.y)
-          const { px: px2, py: py2 } = this.toDevicePx(state, f1.x, f1.y)
-          this.fire(g.owner.pinchStart(px1, py1, px2, py2))
-        }
+        this.nativeInteraction(state).pinchStreaming.pinchStart(p, p.space)
         break
       }
       case 'input:pinch:move': {
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) break
         const p = msg.payload as InputPinchStart['payload']
-        const f0 = this.fromFrame(state, p.f0.x, p.f0.y, p.space)
-        const f1 = this.fromFrame(state, p.f1.x, p.f1.y, p.space)
-        const g = this.gestureOwner(state, 'pinch')
-        if (g?.via === 'helper') {
-          g.owner.pinchMove(f0.x, f0.y, f1.x, f1.y)
-        } else if (g?.via === 'channel') {
-          const { px: px1, py: py1 } = this.toDevicePx(state, f0.x, f0.y)
-          const { px: px2, py: py2 } = this.toDevicePx(state, f1.x, f1.y)
-          this.fire(g.owner.pinchMove(px1, py1, px2, py2))
-        }
+        this.nativeInteraction(state).pinchStreaming.pinchMove(p, p.space)
         break
       }
       case 'input:pinch:end': {
@@ -3527,14 +3620,10 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         if (requestId === null) break
         const state = this.deviceStates.get(msg.sessionId)
         if (!state) { this.ackNoSession(msg.sessionId, requestId); break }
-        const closed = this.closeGesture(state, 'pinch')
         const seq = state.bootSeq
-        void (async () => this.ackInput(state,
-          closed.via === 'none' ? closed.outcome
-            : closed.via === 'helper' ? closed.owner.pinchEnd()   // 'unsupported' — the adb path has no pinch at all
-            : await this.dispatchTo(closed.owner, () => closed.owner.pinchEnd()),
-          seq, requestId,
-        ))().catch((e) => logger.error('input:pinch:end ack failed:', e))
+        void Promise.resolve(this.nativeInteraction(state).pinchStreaming.pinchEnd())
+          .then((outcome) => this.ackInput(state, outcome, seq, requestId))
+          .catch((e) => logger.error('input:pinch:end ack failed:', e))
         break
       }
       case 'input:rotate': {
@@ -3660,7 +3749,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
           const helper = state.touchHelper
           if (name === undefined) return this.ackInput(state, 'malformed', seq, requestId)
           if (!helper) return this.ackInput(state, 'channel-down', seq, requestId)
-          return this.ackInput(state, await helper.pressButton(name), seq, requestId)
+          return this.ackInput(state, await this.nativeInteraction(state).pressButton(name), seq, requestId)
         })().catch((e) => logger.error('input:button ack failed:', e))
         break
       }
@@ -3726,7 +3815,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
         // "dispatched nothing while claiming otherwise" — not "dispatched nothing".)
         // Ack on completion so a following input step (e.g. pressKey Enter) is
         // only sent after the text has actually landed.
-        Promise.resolve(text ? this.typeText(serial, text) : undefined)
+        Promise.resolve(this.nativeInteraction(state!).typeText(text ?? ''))
           .then(() => this.sendMsg({ type: 'input:type-done', sessionId, requestId }))
           .catch((e: unknown) => {
             const message = e instanceof Error ? e.message : String(e)
@@ -3748,7 +3837,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
           // both agents read the same message the same way.
           const { code, modifiers } = (msg.payload ?? {}) as { code?: string; modifiers?: number }
           if (code === undefined) return this.ackInput(state, 'malformed', seq, requestId)
-          return this.ackInput(state, await this.handleKeyInput(serial, code, modifiers ?? 0), seq, requestId)
+          return this.ackInput(state, await this.nativeInteraction(state).pressKey(code, modifiers ?? 0), seq, requestId)
         })().catch((e) => logger.error('input:key ack failed:', e))
         break
       }
@@ -4114,8 +4203,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
           this.sendMsg({ type: 'ui:tree:error', sessionId, requestId, message: 'No booted device' })
           break
         }
-        this.adb.dumpUiHierarchy(serial)
-          .then((xml) => this.parseTree(serial, xml))
+        this.nativeInteraction(state!).queryUITree()
           .then(({ elements, aspect }) => this.sendMsg({
             type: 'ui:tree:response', sessionId, requestId, elements, ...(aspect !== undefined ? { aspect } : {}),
           }))

@@ -178,19 +178,23 @@ describe('both clients declare what they do with every browser-inbound message',
     // If they were identical, a shared module would be right and the duplication would be waste. They are
     // not: `flow-runner` sends no shutdown, so it ignores a pair `mcp-server` settles waiters on, and it reads the
     // device info into a run's video (A4), which `mcp-server` has no use for. Asserted rather than trusted, because
-    // the day they *do* converge is the day this decision should be revisited. The lease pair differs too: only the
-    // flow runner leases, an MCP agent picks its device. `session:chrome` left this list when both began keeping it
+    // the day they *do* converge is the day this decision should be revisited. The lease pair left this list when MCP
+    // runner accounts gained `lease_device`. `session:chrome` left this list when both began keeping it
     // for the buttons a flow's `pressButton` is checked against before it runs. The paste pair differs since Flow
     // Capture: its replay pastes what the person pasted (`pasteText`), and nothing in `mcp-server` pastes. So does the
     // keyboard-set pair (#1135): the dashboard's replay asks for it through this package's channel, `run_flow` resets nothing.
     // And MCP Flow Capture's (L6a): only an MCP client arms observation, reads what it saw, and resets for its Verify.
     const [mcp, flow] = PACKAGES.map(({ dir }) =>
       entries(readFileSync(join(root, dir, 'inboundDisposition.ts'), 'utf8')))
+    for (const type of ['device:leased', 'device:lease-refused']) {
+      expect(mcp.get(type), `MCP handles ${type}`).toMatch(HANDLED)
+      expect(flow.get(type), `flow-runner handles ${type}`).toMatch(HANDLED)
+    }
     const differing = [...mcp].filter(([t, v]) => HANDLED.test(v) !== HANDLED.test(flow.get(t) ?? ''))
     expect(differing.map(([t]) => t).sort()).toEqual([
       'capture:observation', 'capture:observe-done', 'capture:observe-error',
       'clipboard:error', 'clipboard:write-done', 'device:keyboard-set-done', 'device:keyboard-set-error',
-      'device:lease-refused', 'device:leased', 'device:run-reset-done', 'device:run-reset-error', 'device:shutdown-done',
+      'device:run-reset-done', 'device:run-reset-error', 'device:shutdown-done',
       'device:shutdown-error', 'session:deviceInfo',
     ])
   })

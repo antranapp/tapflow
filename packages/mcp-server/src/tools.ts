@@ -417,6 +417,23 @@ export function registerTools(server: McpServer, client: TapflowClient): void {
     },
   )
 
+  if (client.usesRunnerAccount) {
+    register(
+      'lease_device',
+      {
+        description: 'Reserve and boot a device. Runner accounts can lease from the runner pool. Release with disconnect_device.',
+        inputSchema: { platform: z.enum(['ios', 'android']) },
+      },
+      async ({ platform }) => {
+        try {
+          return ok(JSON.stringify(await client.leaseDevice(platform)))
+        } catch (error) {
+          return err(`lease_device failed: ${(error as Error).message}`)
+        }
+      },
+    )
+  }
+
   register(
     'connect_device',
     {

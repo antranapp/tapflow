@@ -1,0 +1,8 @@
+{
+  "viewport": { "width": 874, "height": 402 },
+  "nodes": [
+    { "type": "Button", "label": "Bookmarks", "rect": { "x": 146, "y": 3, "width": 44, "height": 44 } },
+    { "type": "Button", "label": "Clipped", "rect": { "x": -10, "y": 390, "width": 50, "height": 44 } },
+    { "type": "Cell", "label": "Offscreen", "rect": { "x": 0, "y": 402, "width": 50, "height": 44 } }
+  ]
+}

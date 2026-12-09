@@ -913,7 +913,15 @@ export interface CaptureObservation {
   landed?: TouchLanding
 }
 
+/** Relay-owned holder state for session-scoped interaction selection. */
+export interface InteractionHolder {
+  type: 'interaction:holder'
+  sessionId: string
+  payload: { mcp: boolean }
+}
+
 export type RelayToAgent =
+  | InteractionHolder
   | AgentRegistered
   | AgentDevicesApplied
   | AgentHelpersRequest
@@ -2758,6 +2766,8 @@ export interface DeviceLease {
   type: 'device:lease'
   requestId: string
   payload: {
+    /** The lease defaults to the existing flow runner behavior. */
+    clientKind?: 'mcp'
     /** Required unless `buildId` is given; with both, the build's platform wins. */
     platform?: 'ios' | 'android'
     /** The build the run installs. The relay reads its platform, which a client holding only `view` cannot. */

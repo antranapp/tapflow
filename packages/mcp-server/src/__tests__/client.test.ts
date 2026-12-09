@@ -133,6 +133,53 @@ describe('TapflowClient', () => {
     })
   })
 
+  describe('leaseDevice', () => {
+    it('rejects a lease when its assigned session terminates before ready', async () => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', features: ['device-lease'] })
+      const lease = client.leaseDevice('ios')
+      const request = await waitForMessage(relay, 'device:lease')
+      relay.send({ type: 'device:leased', requestId: request['requestId'], sessionId: 'leased', deviceId: 'sim', deviceName: 'Simulator', source: 'boot' })
+      relay.send({ type: 'session:terminated', sessionId: 'unrelated', reason: 'agent-disconnected' })
+      relay.send({ type: 'session:terminated', sessionId: 'leased', reason: 'agent-disconnected' })
+      echoReply(relay, 'agents:list', { type: 'agents:listed' })
+      const outcome = await Promise.race([lease.catch((error: unknown) => error), client.listDevices()])
+      expect(outcome).toBeInstanceOf(Error)
+      expect(String(outcome)).toMatch(/leased.*agent-disconnected/)
+    })
+
+    it('waits for the boot reply correlated with the leased simulator and preserves its watch link', async () => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', features: ['device-lease'] })
+      const lease = client.leaseDevice('ios')
+      const request = await waitForMessage(relay, 'device:lease')
+      expect(request['payload']).toEqual({ platform: 'ios', clientKind: 'mcp', stream: false })
+      const requestId = request['requestId']
+      const watchUrl = 'https://relay.example.test/automation/sessions/leased'
+      relay.send({ type: 'device:leased', requestId, sessionId: 'leased', deviceId: 'sim', deviceName: 'Simulator', source: 'boot' })
+      relay.send({ type: 'session:joined', sessionId: 'leased', watchUrl })
+      relay.send({ type: 'device:ready', sessionId: 'leased', requestId })
+      await expect(lease).resolves.toEqual({ sessionId: 'leased', deviceId: 'sim', deviceName: 'Simulator', source: 'boot', watchUrl })
+    })
+
+    it('returns a lease refusal to the caller', async () => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', features: ['device-lease'] })
+      echoReply(relay, 'device:lease', { type: 'device:lease-refused', message: 'no ios device in the runner pool' })
+      await expect(client.leaseDevice('ios')).rejects.toThrow('no ios device in the runner pool')
+    })
+
+    it.each([
+      { type: 'device:boot-error', message: 'Simulator did not boot', deviceName: 'Simulator' },
+      { type: 'device:ready', message: 'Invalid device lease response', deviceName: undefined },
+    ])('reports the assigned session cause when a lease fails after $type', async ({ type, message, deviceName }) => {
+      echoReply(relay, 'agents:list', { type: 'agents:listed', features: ['device-lease'] })
+      const lease = client.leaseDevice('ios')
+      const requestId = (await waitForMessage(relay, 'device:lease'))['requestId']
+      relay.send({ type: 'device:leased', requestId, sessionId: 'leased', deviceId: 'sim', deviceName, source: 'boot' })
+      relay.send({ type: 'session:agent-away', sessionId: 'leased' })
+      relay.send({ type, requestId, sessionId: 'leased', ...(type === 'device:boot-error' ? { message } : {}) })
+      await expect(lease).rejects.toThrow(`${message} — the agent's connection to the relay went away`)
+    })
+  })
+
   describe('connectDevice', () => {
     it('sends session:start and resolves on session:joined', async () => {
       setTimeout(() => relay.send({ type: 'session:joined', sessionId: 'sess-1' }), 10)

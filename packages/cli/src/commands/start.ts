@@ -1,6 +1,6 @@
 import { RelayServer, initDb, config, loadLaunchDefaults, install, configFound, assertInstallDir, createCertProvider, startTlsBackgroundTasks, buildCorsOrigins, proxyWithoutPublicUrlWarning, resolveRelayDisplayHost, resolveTunnelPort, isInitialized } from '@tapflowio/relay'
 import type { TunnelRuntime } from '@tapflowio/relay'
-import { AgentRegistry } from '@tapflowio/agent-core'
+import { AgentRegistry, type ConnectedAgent } from '@tapflowio/agent-core'
 import path from 'path'
 import { requestAudioPermission, isAudioSupported } from '@tapflowio/ios-agent'
 import { shouldPrimeAudio } from '../lib/audio-priming.js'
@@ -139,7 +139,7 @@ export async function cmdStart(opts: StartOptions): Promise<void> {
     return
   }
 
-  const agents: Array<{ disconnect(): void }> = []
+  const agents: ConnectedAgent[] = []
   // Set by the first signal. A connect still in flight then is not pushed but disconnected when it resolves,
   // no further platform is started, and the ready banner is not printed: the cleanup above has already run.
   let shuttingDown = false
@@ -156,6 +156,7 @@ export async function cmdStart(opts: StartOptions): Promise<void> {
       stopTls?.()
       agents.forEach((a) => a.disconnect())
     },
+    drain: () => Promise.allSettled(agents.map((agent) => agent.waitForDisconnect?.())),
   })
   process.on('SIGINT', shutdown(0))
   process.on('SIGTERM', shutdown(143))
@@ -170,6 +171,7 @@ export async function cmdStart(opts: StartOptions): Promise<void> {
       spinner.stop(true)
       if (shuttingDown) {
         agent.disconnect()
+        await agent.waitForDisconnect?.()
         return
       }
       agents.push(agent)

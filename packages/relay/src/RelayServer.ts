@@ -11,7 +11,7 @@ import type { AgentIdentity, InstalledBuild, ParticipantIdentity, ParticipantRec
 import type { AgentResources } from './types.js'
 import type { DeviceDetails, UIElement } from './types.js'
 import type { ReachResult, SessionInfo, ReachTarget, RelayedTouchEnd, TouchLanding, TouchObservation } from '@tapflowio/protocol'
-import type { AdmissionRefusal, BootRefusalReason, ChromePayload, LeaseRefusalReason, InputErrorReason, KeyboardState, MacAdmission, RelayOutbound, PosturesPayload, WatchActionKind, WatchRefusal, ShareRefused, ShareRefusal, SharePeerCursor } from '@tapflowio/protocol'
+import type { AdmissionRefusal, BootRefusalReason, ChromePayload, DeviceShutdown, LeaseRefusalReason, InputErrorReason, KeyboardState, MacAdmission, RelayOutbound, PosturesPayload, WatchActionKind, WatchRefusal, ShareRefused, ShareRefusal, SharePeerCursor } from '@tapflowio/protocol'
 import { gestureAction, keyForWatchers, pinchAction } from './lib/watchActions.js'
 import { HostBootGate, GATE_DEFAULTS, type BooterClass, type Effect, type GateEvent, type GateTiming } from './admission/HostBootGate.js'
 import { defaultCap, idleToFree, planCapacity, type CapacityDevice, type CapacityPlan } from './admission/capacity.js'
@@ -1289,7 +1289,10 @@ export class RelayServer {
   /** A session is gone for good: from the manager, from the per-session state, and from the boot gate. */
   private removeSession(sessionId: string): void {
     const removing = this.sessions.get(sessionId)
-    if (removing) this.disarmObserve(removing)
+    if (removing) {
+      this.disarmObserve(removing)
+      this.syncInteractionHolder(removing, false)
+    }
     // Here and not in `forgetSessionState`, which `session:leave` also runs: an MCP client that borrowed the device and
     // leaves must not take the person's capture with it (a borrow has sealed it already, at the join).
     this.captures.seal(sessionId)
@@ -1699,6 +1702,7 @@ export class RelayServer {
       // the countdown, which the loop below would do. A session left this way is no longer this socket's to release.
       for (const id of this.sessions.sharedSessionsOf(ws)) this.leaveShared(id, ws)
       for (const held of this.sessions.getByBrowserSocket(ws)) {
+        this.syncInteractionHolder(held, false)
         this.disarmObserve(held)
         this.sessions.clearBrowser(held.id, () => this.idleShutdown(held.id))
         // Spent, as on a leave: the countdown just started is the one it would have handed back.
@@ -1947,7 +1951,10 @@ export class RelayServer {
           // An automation client that stopped a person's idle countdown by joining starts it again by leaving;
           // otherwise a leave keeps the device up, as it always has (a CI job reuses the device it left).
           const resume = leaving?.idleResumeOnLeave === true
-          if (leaving) this.disarmObserve(leaving)
+          if (leaving) {
+            this.syncInteractionHolder(leaving, false)
+            this.disarmObserve(leaving)
+          }
           // Cleared after, not before: `clearBrowser` reads it to record whose countdown this is.
           this.sessions.clearBrowser(msg.sessionId, resume ? () => this.idleShutdown(msg.sessionId) : undefined)
           if (leaving) leaving.idleResumeOnLeave = false
@@ -2056,39 +2063,38 @@ export class RelayServer {
         }
         break
       }
-      case 'device:shutdown-done': {
-        this.gateEvent({ kind: 'shutdown-done', sessionId: msg.sessionId })
-        const session = this.sessions.get(msg.sessionId)
-        if (!session) break
-        this.sessions.updateDeviceStatus(session.id, 'shutdown')
-        this.sessions.setReadySent(session.id, false)
-        this.sessions.setDeviceServiceTier(session.id, undefined)
-        this.forgetInstall(session, 'The device shut down')
-        this.sessions.settleShutdown(session.id)
-        // Unless a boot went out after the shutdown this answers: the shutdown carries no correlator, and a device
-        // the relay shut down to make room can be picked up and started again before the agent reports back.
-        if (session.lastBootPending === undefined) session.lastBoot = undefined
-        session.lastBootExpired = undefined
-        session.evictingAt = undefined
-        if (session.browserSocket?.readyState === WebSocket.OPEN) {
-          session.browserSocket.send(JSON.stringify(raw))
-        }
-        if (session.agentSocket === ws) this.trackDestructive(session, 'device:shutdown', msg.requestId, 'answered')
-        this.answerShutdownRequester(session, msg.requestId, raw)
-        break
-      }
+      case 'device:shutdown-done':
       case 'device:shutdown-error': {
-        // The agent's half of the pair (#455). Device status is left alone: the shutdown was attempted
-        // and not confirmed, so the device may well still be running.
         const session = this.sessions.get(msg.sessionId)
         if (!session) break
-        // An eviction the agent could not carry out: the device may still be up, so it is up again as far as the cap
-        // and the next boot's classification are concerned.
-        if (session.evictingAt !== undefined) {
-          session.evictingAt = undefined
-          this.sessions.updateDeviceStatus(session.id, 'booted')
+        // An earlier caller can still get its reply after a rebind. Its result must leave the newer
+        // shutdown's state alone, including an id-less capacity eviction.
+        if (msg.requestId !== undefined && session.latestShutdownRequestId !== undefined &&
+            msg.requestId !== session.latestShutdownRequestId) {
+          // It still answers its own dispatch, so the pending count for that id goes down.
+          if (session.agentSocket === ws) this.trackDestructive(session, 'device:shutdown', msg.requestId, 'answered')
+          this.answerShutdownRequester(session, msg.requestId, raw, false)
+          break
         }
-        this.sessions.undoShutdown(session.id)
+        if (msg.type === 'device:shutdown-done') {
+          this.gateEvent({ kind: 'shutdown-done', sessionId: session.id })
+          this.sessions.updateDeviceStatus(session.id, 'shutdown')
+          this.sessions.setReadySent(session.id, false)
+          this.sessions.setDeviceServiceTier(session.id, undefined)
+          this.forgetInstall(session, 'The device shut down')
+          this.sessions.settleShutdown(session.id)
+          // A device shut down to make room may be picked up and started again before the agent reports back.
+          if (session.lastBootPending === undefined) session.lastBoot = undefined
+          session.lastBootExpired = undefined
+          session.evictingAt = undefined
+        } else {
+          // A failed eviction leaves the device up for the cap and the next boot's classification.
+          if (session.evictingAt !== undefined) {
+            session.evictingAt = undefined
+            this.sessions.updateDeviceStatus(session.id, 'booted')
+          }
+          this.sessions.undoShutdown(session.id)
+        }
         if (session.browserSocket?.readyState === WebSocket.OPEN) {
           session.browserSocket.send(JSON.stringify(raw))
         }
@@ -2121,6 +2127,7 @@ export class RelayServer {
         this.sessions.updateDeviceStatus(session.id, 'booted')
         this.sessions.setReadySent(session.id, true)
         // Again on every ready: an agent that restarted has lost the watch, and one that did not changes nothing.
+        this.syncInteractionHolder(session, true)
         this.syncAppLogWatch(session, { resend: true })
         // A boot sets observation by what it was sent, after any `capture:observe` that reached the agent while it ran: an
         // `off` from a holder that left mid-boot, an `on` sent after the boot. Put right once, to the last of those (pre-PR
@@ -2338,7 +2345,7 @@ export class RelayServer {
         // have ended on — so the capture ends here, not only when the countdown runs out.
         this.captures.seal(target.session.id)
         this.appLogLaunches.delete(target.session.id)
-        target.session.agentSocket.send(JSON.stringify(msg))
+        this.dispatchShutdown(target.session, msg)
         break
       }
       // Door checks, one policy per request: an uncorrelatable request is not forwarded, not rebuilt and
@@ -2606,17 +2613,16 @@ export class RelayServer {
     this.shutdownRequesters.set(key, { sessionId, requestId, ws, timer })
   }
 
-  /** Hands the agent's answer to whoever asked for it, when that is not the holder — who already has it. */
-  private answerShutdownRequester(session: Session, requestId: string | undefined, raw: Readonly<Record<string, unknown>>): void {
+  /** Hands the agent's answer to whoever asked for it, unless it was already forwarded to them as holder. */
+  private answerShutdownRequester(session: Session, requestId: string | undefined, raw: Readonly<Record<string, unknown>>, forwardedToHolder = true): void {
     if (requestId === undefined) return
     const key = shutdownRequesterKey(session.id, requestId)
     const entry = this.shutdownRequesters.get(key)
     if (!entry) return
     clearTimeout(entry.timer)
     this.shutdownRequesters.delete(key)
-    // Compared now rather than at dispatch: a caller that has joined since holds the session, and was sent
-    // this a line ago.
-    if (entry.ws === session.browserSocket) return
+    // Compared now rather than at dispatch: the caller may have joined since.
+    if (forwardedToHolder && entry.ws === session.browserSocket) return
     if (entry.ws.readyState === WebSocket.OPEN) entry.ws.send(JSON.stringify(raw))
   }
 
@@ -3084,6 +3090,7 @@ export class RelayServer {
         this.sendTo(ws, { type: 'capture:observe', sessionId, requestId: randomUUID(), payload: { on: true } })
       }
       if (s?.browserSocket) {
+        this.syncInteractionHolder(s, true)
         this.sendTo(s.browserSocket, { type: 'session:rebound', sessionId, capabilities: msg.capabilities ?? [] })
       }
       this.tellWatchers(sessionId, { type: 'session:rebound', sessionId, capabilities: msg.capabilities ?? [] })
@@ -3326,7 +3333,7 @@ export class RelayServer {
       type: 'device:leased', requestId, sessionId: session.id, deviceId: session.deviceId, deviceName: session.deviceName,
       platform, source: candidates.find((c) => c.sessionId === session.id)!.pool ? 'pool' : 'boot',
     })
-    this.handleSessionStart(ws, { type: 'session:start', sessionId: session.id, clientKind: 'flow-runner', ...(payload.stream === false ? { stream: false } : {}) })
+    this.handleSessionStart(ws, { type: 'session:start', sessionId: session.id, clientKind: payload.clientKind ?? 'flow-runner', ...(payload.stream === false ? { stream: false } : {}) })
     // The checks above are the join's own, so this holds; if it ever does not, the join has answered the client.
     if (!this.ownsSession(ws, session)) return
     this.handleBoot(ws, {
@@ -3441,6 +3448,8 @@ export class RelayServer {
         return
       }
     }
+    const replacesMcpHolder = session.holderKind === 'mcp' &&
+      (session.browserSocket !== ws || msg.clientKind !== 'mcp')
     try {
       const joined = this.sessions.join(
         msg.sessionId, ws, this.ownerRecord(ws), (h) => this.isAlive(h),
@@ -3486,6 +3495,9 @@ export class RelayServer {
       type: 'session:joined', sessionId: msg.sessionId, capabilities: session.agentCapabilities ?? [],
       ...(isAiClientKind(msg.clientKind) ? this.watchUrlField(msg.sessionId) : {}),
     })
+    // A new holder can win before the old socket's close handler runs.
+    if (replacesMcpHolder) this.syncInteractionHolder(session, false, true)
+    this.syncInteractionHolder(session, true)
     // Who holds it decides whether the app is watched at all (`syncAppLogWatch`).
     this.syncAppLogWatch(session)
     if (agentAway) {
@@ -4025,11 +4037,16 @@ export class RelayServer {
     }
     this.trackDestructive(session, 'device:shutdown', undefined, 'sent')
     this.sessions.noteShutdownSent(session.id)
-    this.sendTo(session.agentSocket, {
+    this.dispatchShutdown(session, {
       type: 'device:shutdown',
       sessionId: session.id,
       payload: { deviceId: session.deviceId },
     })
+  }
+
+  private dispatchShutdown(session: Session, msg: DeviceShutdown): void {
+    session.latestShutdownRequestId = msg.requestId ?? null
+    this.sendTo(session.agentSocket, msg)
   }
 
   /**
@@ -4125,7 +4142,7 @@ export class RelayServer {
     logger.info(`boot gate: shutting down idle automation device ${session.deviceName} on ${hostKeyOf(session)} to make room`)
     this.trackDestructive(session, 'device:shutdown', undefined, 'sent')
     this.sessions.noteShutdownSent(session.id)
-    this.sendTo(session.agentSocket, { type: 'device:shutdown', sessionId: session.id, payload: { deviceId: session.deviceId } })
+    this.dispatchShutdown(session, { type: 'device:shutdown', sessionId: session.id, payload: { deviceId: session.deviceId } })
   }
 
   /** Where a browser-role command can be dispatched, or what its sender needs to be told instead.
@@ -4956,6 +4973,13 @@ export class RelayServer {
     if (!session || session.agentSocket !== ws) return
     this.captures.recordLanded(session.id, captureHolder(session), msg.requestId, msg.landed)
     this.passObservation(session, msg.requestId, { landed: msg.landed })
+  }
+
+  private syncInteractionHolder(session: Session, holding: boolean, replacingMcp = false): void {
+    if ((!replacingMcp && session.holderKind !== 'mcp') || session.agentSocket.readyState !== WebSocket.OPEN) return
+    this.sendTo(session.agentSocket, {
+      type: 'interaction:holder', sessionId: session.id, payload: { mcp: holding },
+    })
   }
 
   /** Whether the session's holder is the MCP client that armed observation (L6a). */

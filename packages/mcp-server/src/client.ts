@@ -692,9 +692,10 @@ export class TapflowClient {
    * The refusals this decorates already say *what* went wrong and give a model nowhere to go: an agent
    * answers a command on a rebound session with `No booted device`, which is true, and which a model will
    * try to fix by booting a device it believes is off. The note is what turns it into a cause — the binding
-   * is gone because the agent reconnected — and names the tool that repairs it.
+   * is gone because the agent reconnected — and names the tool that repairs it. A lease that failed
+   * before assignment has no session record to read.
    */
-  private failed(sessionId: string, message: string, note = this.sessionNote(sessionId)): Error {
+  private failed(sessionId: string | undefined, message: string, note = sessionId === undefined ? undefined : this.sessionNote(sessionId)): Error {
     return new Error(note ? `${message} — ${note}` : message)
   }
 
@@ -951,6 +952,57 @@ export class TapflowClient {
     this.send({ type: 'agents:list' })
     const msg = await this.waitFor((m) => m['type'] === 'agents:listed', 5_000)
     return (msg['sessions'] as AgentSession[]) ?? []
+  }
+
+  get usesRunnerAccount(): boolean {
+    return this.connectedWith?.startsWith('tflw_run_') === true
+  }
+
+  async leaseDevice(platform: 'ios' | 'android'): Promise<{
+    sessionId: string
+    deviceId: string
+    deviceName: string
+    source: 'pool' | 'boot'
+    watchUrl: string
+  }> {
+    if (!(await this.relayFeatures()).includes('device-lease')) {
+      throw this.failed(undefined, 'This relay does not support device leasing')
+    }
+    const requestId = randomUUID()
+    const socketChanged = this.socketWatch()
+    let lease: RelayMsg | undefined
+    let watchUrl: unknown
+    this.send({ type: 'device:lease', requestId, payload: { platform, clientKind: 'mcp', stream: false } })
+    try {
+      const reply = await this.waitFor((msg) => {
+        if (msg['type'] === 'session:joined' && lease && msg['sessionId'] === lease['sessionId']) {
+          watchUrl = msg['watchUrl']
+        }
+        // A lease sends the assignment before joining. An addressed join refusal carries no lease request ID.
+        if ((msg['type'] === 'error' || msg['type'] === 'session:terminated') && lease && msg['sessionId'] === lease['sessionId']) return true
+        if (msg['requestId'] !== requestId) return false
+        if (msg['type'] === 'device:leased') lease = msg
+        return msg['type'] === 'device:lease-refused' ||
+          (lease !== undefined && msg['sessionId'] === lease['sessionId'] &&
+            (msg['type'] === 'device:ready' || msg['type'] === 'device:boot-error'))
+      }, BOOT_DEADLINE_MS)
+      const sessionId = typeof lease?.['sessionId'] === 'string' ? lease['sessionId'] : undefined
+      if (reply['type'] === 'session:terminated' && sessionId !== undefined) {
+        throw this.failed(sessionId, `Lease ended for session ${sessionId}`)
+      }
+      if (reply['type'] !== 'device:ready' || !lease) {
+        throw this.failed(sessionId, String(reply['message'] ?? 'The leased device did not boot'))
+      }
+      const { deviceId, deviceName, source } = lease
+      if (sessionId === undefined || typeof deviceId !== 'string' || typeof deviceName !== 'string' ||
+        (source !== 'pool' && source !== 'boot')) throw this.failed(sessionId, 'Invalid device lease response')
+      this.held.add(sessionId)
+      this.released.delete(sessionId)
+      return { sessionId, deviceId, deviceName, source, watchUrl: this.watchUrlFor(sessionId, watchUrl) }
+    } catch (error) {
+      if (!socketChanged() && typeof lease?.['sessionId'] === 'string') this.disconnectDevice(lease['sessionId'])
+      throw error
+    }
   }
 
   /** @returns where a person can watch this session in the dashboard — see `watchUrlFor`. */
