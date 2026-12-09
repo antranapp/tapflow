@@ -43,12 +43,22 @@ describe('resolveTeammateBases', () => {
   })
 
   it.each(['http://localhost:3001', 'http://127.0.0.1:3001', 'http://[::1]:3001'])(
-    'replaces a local viewer (%s) with the relay LAN address at the relay port (rows B, D)',
+    'replaces a local viewer (%s) with the relay LAN address: the page\'s own port for a link, the relay\'s for an agent (rows B, D)',
     (url) => {
       expect(resolveTeammateBases(info({ lanHost: '192.168.0.50' }), viewer(url)))
-        .toEqual({ linkBase: 'http://192.168.0.50:4000', agentWsBase: 'ws://192.168.0.50:4000' })
+        .toEqual({ linkBase: 'http://192.168.0.50:3001', agentWsBase: 'ws://192.168.0.50:4000' })
     },
   )
+
+  it('keeps the relay port for a link when the relay serves the page itself', () => {
+    expect(resolveTeammateBases(info({ lanHost: '192.168.0.50' }), viewer('http://localhost:4000')))
+      .toEqual({ linkBase: 'http://192.168.0.50:4000', agentWsBase: 'ws://192.168.0.50:4000' })
+  })
+
+  it('leaves the port off a link when the page is on its scheme\'s default port', () => {
+    expect(resolveTeammateBases(info({ lanHost: '192.168.0.50' }), viewer('http://localhost/')))
+      .toEqual({ linkBase: 'http://192.168.0.50', agentWsBase: 'ws://192.168.0.50:4000' })
+  })
 
   it('falls back to the viewer when the relay could not be asked', () => {
     expect(resolveTeammateBases(null, viewer('http://localhost:3000')))
@@ -98,7 +108,8 @@ describe('loadTeammateBases', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     // The signal is what lets the deadline end a lookup that never settles.
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/relay/host', expect.objectContaining({ credentials: 'include', signal: expect.any(AbortSignal) }))
-    expect(results.map((r) => r.linkBase)).toEqual(Array(3).fill('http://192.168.0.50:4000'))
+    // jsdom's page is http://localhost:3000, so the link keeps that port.
+    expect(results.map((r) => r.linkBase)).toEqual(Array(3).fill('http://192.168.0.50:3000'))
   })
 
   it('does not cache a failed lookup', async () => {

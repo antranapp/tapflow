@@ -53,11 +53,14 @@ const LOCAL_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]']
 
 export function resolveTeammateBases(info: RelayHostInfo | null, viewer: Viewer): TeammateBases {
   const wsScheme = viewer.protocol === 'https:' ? 'wss' : 'ws'
-  const lan = info?.lanHost && info.port !== undefined && LOCAL_HOSTNAMES.includes(viewer.hostname)
-    ? `${info.lanHost}:${info.port}`
-    : null
+  const local = Boolean(info?.lanHost) && LOCAL_HOSTNAMES.includes(viewer.hostname)
+  const lan = local && info?.port !== undefined ? `${info.lanHost}:${info.port}` : null
+  // A link opens the web app, which is served on the port this page came from: the relay's own in an install,
+  // Vite's (3001) under `pnpm dev`, where the relay serves no dashboard and its port answered the link with 404.
+  // `host` minus `hostname` is that port with its colon, or nothing on the scheme's default port.
+  const lanPage = local ? `${info?.lanHost}${viewer.host.slice(viewer.hostname.length)}` : null
   return {
-    linkBase: info?.publicBaseUrl ?? (lan ? `${viewer.protocol}//${lan}` : viewer.origin),
+    linkBase: info?.publicBaseUrl ?? (lanPage ? `${viewer.protocol}//${lanPage}` : viewer.origin),
     agentWsBase: info?.agentRelayUrl ?? (lan ? `${wsScheme}://${lan}` : `${wsScheme}://${viewer.host}`),
     ...(info?.publicUrlWarning ? { publicUrlWarning: info.publicUrlWarning } : {}),
     ...(info?.agentUrlWarning ? { agentUrlWarning: info.agentUrlWarning } : {}),
