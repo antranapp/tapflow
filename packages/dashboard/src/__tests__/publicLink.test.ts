@@ -120,6 +120,16 @@ describe('loadTeammateBases', () => {
     expect(results.map((r) => r.linkBase)).toEqual(Array(3).fill('http://192.168.0.50:3000'))
   })
 
+  it('gives a built dashboard\'s link the relay port, whatever port the page is on', async () => {
+    vi.stubEnv('DEV', false)
+    try {
+      stubRelayHost({ ok: true, body: info({ lanHost: '192.168.0.50' }) })
+      await expect(loadTeammateBases()).resolves.toMatchObject({ linkBase: 'http://192.168.0.50:4000' })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('does not cache a failed lookup', async () => {
     const fetchMock = stubRelayHost({ ok: false, body: { error: 'Unauthorized' } })
     await loadTeammateBases()

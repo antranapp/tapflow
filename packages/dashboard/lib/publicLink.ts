@@ -55,7 +55,8 @@ const LOCAL_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]']
  * `devServer`: the page comes from Vite rather than the relay. A link opens the web app, and under `pnpm dev` that is
  * Vite's port (3001) — the relay's serves no dashboard there and answered the link with 404. Everywhere else the relay
  * serves the page and its own port is the one to hand out: the page's port may be an SSH forward or the loopback-only
- * tunnel port, which a teammate cannot open.
+ * tunnel port, which a teammate cannot open. A dev link opens from the LAN only when Vite runs with `--host`
+ * (docs/reference/performance.md); the relay's port could not serve it either way.
  */
 export function resolveTeammateBases(
   info: RelayHostInfo | null,
