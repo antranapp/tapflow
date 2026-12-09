@@ -207,7 +207,7 @@ describe('Team — the invite link a teammate gets', () => {
 
     await sendInvite()
 
-    expect(await screen.findByDisplayValue('http://192.168.0.50:4000/invite?token=t')).toBeInTheDocument()
+    expect(await screen.findByDisplayValue('http://192.168.0.50:3000/invite?token=t')).toBeInTheDocument()
   })
 
   it('says the link was copied only when it was', async () => {
@@ -341,7 +341,7 @@ describe('Team — the reset link an Admin hands over', () => {
     stubClipboard(undefined)
     stubFetch({ token: 't', emailSent: false, inviteUrl: null }, { ...noHost, lanHost: '192.168.0.50' }, { token: 'r', emailSent: false, resetUrl: null })
     await pressReset()
-    expect(await screen.findByDisplayValue('http://192.168.0.50:4000/reset-password?token=r')).toBeInTheDocument()
+    expect(await screen.findByDisplayValue('http://192.168.0.50:3000/reset-password?token=r')).toBeInTheDocument()
     expect(screen.getByText(/copy this reset link:/i)).toBeInTheDocument()
     expect(vi.mocked(toast.warning).mock.calls[0][0]).not.toMatch(/copied/i)
   })

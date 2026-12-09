@@ -51,13 +51,25 @@ export interface TeammateBases {
 
 const LOCAL_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]']
 
-export function resolveTeammateBases(info: RelayHostInfo | null, viewer: Viewer): TeammateBases {
+/**
+ * `devServer`: the page comes from Vite rather than the relay. A link opens the web app, and under `pnpm dev` that is
+ * Vite's port (3001) — the relay's serves no dashboard there and answered the link with 404. Everywhere else the relay
+ * serves the page and its own port is the one to hand out: the page's port may be an SSH forward or the loopback-only
+ * tunnel port, which a teammate cannot open. A dev link opens from the LAN only when Vite runs with `--host`
+ * (docs/reference/performance.md); the relay's port could not serve it either way.
+ */
+export function resolveTeammateBases(
+  info: RelayHostInfo | null,
+  viewer: Viewer,
+  devServer: boolean = import.meta.env.DEV,
+): TeammateBases {
   const wsScheme = viewer.protocol === 'https:' ? 'wss' : 'ws'
-  const lan = info?.lanHost && info.port !== undefined && LOCAL_HOSTNAMES.includes(viewer.hostname)
-    ? `${info.lanHost}:${info.port}`
-    : null
+  const local = Boolean(info?.lanHost) && LOCAL_HOSTNAMES.includes(viewer.hostname)
+  const lan = local && info?.port !== undefined ? `${info.lanHost}:${info.port}` : null
+  // `host` minus `hostname` is the page's port with its colon, or nothing on the scheme's default port.
+  const lanPage = devServer && local ? `${info?.lanHost}${viewer.host.slice(viewer.hostname.length)}` : lan
   return {
-    linkBase: info?.publicBaseUrl ?? (lan ? `${viewer.protocol}//${lan}` : viewer.origin),
+    linkBase: info?.publicBaseUrl ?? (lanPage ? `${viewer.protocol}//${lanPage}` : viewer.origin),
     agentWsBase: info?.agentRelayUrl ?? (lan ? `${wsScheme}://${lan}` : `${wsScheme}://${viewer.host}`),
     ...(info?.publicUrlWarning ? { publicUrlWarning: info.publicUrlWarning } : {}),
     ...(info?.agentUrlWarning ? { agentUrlWarning: info.agentUrlWarning } : {}),

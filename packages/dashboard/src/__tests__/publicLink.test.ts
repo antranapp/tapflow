@@ -45,10 +45,28 @@ describe('resolveTeammateBases', () => {
   it.each(['http://localhost:3001', 'http://127.0.0.1:3001', 'http://[::1]:3001'])(
     'replaces a local viewer (%s) with the relay LAN address at the relay port (rows B, D)',
     (url) => {
-      expect(resolveTeammateBases(info({ lanHost: '192.168.0.50' }), viewer(url)))
+      expect(resolveTeammateBases(info({ lanHost: '192.168.0.50' }), viewer(url), false))
         .toEqual({ linkBase: 'http://192.168.0.50:4000', agentWsBase: 'ws://192.168.0.50:4000' })
     },
   )
+
+  it('keeps the relay port for a link when the relay serves a page reached on another local port (an SSH forward)', () => {
+    expect(resolveTeammateBases(info({ lanHost: '192.168.0.50' }), viewer('http://localhost:8080'), false))
+      .toEqual({ linkBase: 'http://192.168.0.50:4000', agentWsBase: 'ws://192.168.0.50:4000' })
+  })
+
+  it.each(['http://localhost:3001', 'http://127.0.0.1:3001', 'http://[::1]:3001'])(
+    'gives a link the dev server\'s port (%s), since the relay serves no dashboard under pnpm dev; an agent keeps the relay\'s',
+    (url) => {
+      expect(resolveTeammateBases(info({ lanHost: '192.168.0.50' }), viewer(url), true))
+        .toEqual({ linkBase: 'http://192.168.0.50:3001', agentWsBase: 'ws://192.168.0.50:4000' })
+    },
+  )
+
+  it('leaves the port off a dev server link on its scheme\'s default port', () => {
+    expect(resolveTeammateBases(info({ lanHost: '192.168.0.50' }), viewer('https://localhost/'), true))
+      .toEqual({ linkBase: 'https://192.168.0.50', agentWsBase: 'wss://192.168.0.50:4000' })
+  })
 
   it('falls back to the viewer when the relay could not be asked', () => {
     expect(resolveTeammateBases(null, viewer('http://localhost:3000')))
@@ -98,7 +116,18 @@ describe('loadTeammateBases', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     // The signal is what lets the deadline end a lookup that never settles.
     expect(fetchMock).toHaveBeenCalledWith('/api/v1/relay/host', expect.objectContaining({ credentials: 'include', signal: expect.any(AbortSignal) }))
-    expect(results.map((r) => r.linkBase)).toEqual(Array(3).fill('http://192.168.0.50:4000'))
+    // Under vitest `import.meta.env.DEV` is true, as under Vite's dev server, so the link keeps jsdom's page port.
+    expect(results.map((r) => r.linkBase)).toEqual(Array(3).fill('http://192.168.0.50:3000'))
+  })
+
+  it('gives a built dashboard\'s link the relay port, whatever port the page is on', async () => {
+    vi.stubEnv('DEV', false)
+    try {
+      stubRelayHost({ ok: true, body: info({ lanHost: '192.168.0.50' }) })
+      await expect(loadTeammateBases()).resolves.toMatchObject({ linkBase: 'http://192.168.0.50:4000' })
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 
   it('does not cache a failed lookup', async () => {
