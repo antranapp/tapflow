@@ -391,7 +391,7 @@ Returns `400 { "error": "name is required" }` for an empty name, and `404 { "err
 
 ### `DELETE /api/v1/apps/:id`
 
-Delete an app and all its builds, with their comments, recordings and run records.
+Delete an app and all its builds, with their comments and recordings.
 
 **Auth:** cookie · **Role:** Admin, Developer or QA
 
@@ -401,7 +401,7 @@ Delete an app and all its builds, with their comments, recordings and run record
 { "ok": true }
 ```
 
-The build files, recordings, run screenshots, run videos and the images attached to its comments are removed from disk. Returns `404 { "error": "App not found" }` when the app does not exist.
+The relay removes build files, recordings and comment images from disk. It deletes runs linked to regular builds along with their screenshots and videos. For scratch builds, the relay keeps the screenshots and videos, detaches the run records from their builds, and schedules the run records for deletion after seven days. Returns `404 { "error": "App not found" }` when the app does not exist.
 
 ### `POST /api/v1/apps/:id/merge`
 

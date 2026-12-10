@@ -161,7 +161,7 @@ tapflow admin init
 
 릴레이가 실행 중이어야 합니다. 명령이 이메일과 최소 8자의 비밀번호를 물으므로 대화형 터미널이 필요합니다. CI처럼 대화형 터미널이 없으면 `1`로 종료합니다.
 
-릴레이는 자신의 컴퓨터(localhost)에서 보낸 요청에만 첫 계정을 만들므로 릴레이 호스트에서 명령을 실행하세요. 릴레이가 요청을 거부하면 `403`으로 응답하며 다른 컴퓨터에서 요청해 거부한 경우에도 CLI는 `Already initialized`를 출력합니다. 릴레이 호스트의 `relay.url`이 다른 주소를 가리키면 설정에 `tls` 섹션이 있을 때(릴레이가 HTTPS로만 서비스함) `--relay https://localhost:<port>`를, 없으면 `--relay http://localhost:<port>`를 지정하세요. `tls` 섹션이 있는 릴레이의 기본 주소는 `https://localhost:<port>`이지만 `relay.url`이 비어 있을 때만 적용되며, `relay.url`이 있으면 그 값을 그대로 사용합니다. 루프백 주소(`localhost`, `127.0.0.1`, `[::1]`)에서는 릴레이의 인증서를 검증하지 않고, 그 밖의 주소는 검증합니다. 릴레이의 도메인 주소는 이 컴퓨터가 아니므로 릴레이가 요청을 거부합니다. CLI가 없는 Docker 컨테이너에서는 [Docker 컨테이너에서 첫 Admin 계정 만들기](/ko/reference/configuration#create-the-first-admin-account-in-a-docker-container-tapflow-admin-email)를 참고하세요.
+릴레이는 자신의 컴퓨터(localhost)에서 보낸 요청에만 첫 계정을 만들므로 릴레이 호스트에서 명령을 실행하세요. 릴레이에 이미 Admin 계정이 있으면 CLI는 **Already initialized**를 표시합니다. 그 밖의 `403` 응답에는 **Initialization refused**를 표시하고, 릴레이가 보낸 사유가 있으면 함께 보여 줍니다. 릴레이 호스트의 `relay.url`이 다른 주소를 가리키면 설정에 `tls` 섹션이 있을 때(릴레이가 HTTPS로만 서비스함) `--relay https://localhost:<port>`를, 없으면 `--relay http://localhost:<port>`를 지정하세요. `tls` 섹션이 있는 릴레이의 기본 주소는 `https://localhost:<port>`이지만 `relay.url`이 비어 있을 때만 적용되며, `relay.url`이 있으면 그 값을 그대로 사용합니다. 루프백 주소(`localhost`, `127.0.0.1`, `[::1]`)에서는 릴레이의 인증서를 검증하지 않고, 그 밖의 주소는 검증합니다. 릴레이의 도메인 주소는 이 컴퓨터가 아니므로 릴레이가 요청을 거부합니다. CLI가 없는 Docker 컨테이너에서는 [Docker 컨테이너에서 첫 Admin 계정 만들기](/ko/reference/configuration#create-the-first-admin-account-in-a-docker-container-tapflow-admin-email)를 참고하세요.
 
 ```text
 ◇  Admin email
