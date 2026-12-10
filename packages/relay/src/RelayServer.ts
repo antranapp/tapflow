@@ -134,7 +134,7 @@ import { handleListApps, handleCreateApp, handleUpdateApp, handleDeleteApp, hand
 import { handleDeviceFavourite, handlePutDevicePrefs, inRunnerPool, withDevicePrefs } from './api/devicePrefs.js'
 import { buildVisibleToRunner } from './lib/buildVisibility.js'
 import { handleListWebhooks, handleCreateWebhook, handleUpdateWebhook, handleDeleteWebhook } from './api/webhooks.js'
-import { handleListComments, handleCreateComment, handleDeleteComment } from './api/comments.js'
+import { handleListComments, handleCreateComment, handleDeleteComment, sweepOrphanCommentAttachments } from './api/comments.js'
 import { handleListMembers, handleInvite, handleUpdateMember, handleDeleteMember } from './api/team.js'
 import { handleListTokens, handleCreateToken, handleRevokeToken } from './api/tokens.js'
 import {
@@ -611,7 +611,7 @@ export class RelayServer {
     errorType: PendingErrorType
   }>()
 
-  constructor(private readonly options: { port: number; publicDir?: string; uploadsDir?: string; idleTimeoutMs?: number; wsBackpressureBytes?: number; screenshotTimeoutMs?: number; uiTreeTimeoutMs?: number; trustedProxies?: string[]; corsOrigins?: string[]; tls?: { cert: string; key: string }; agentGraceMs?: number; pendingBootTtlMs?: number; bootGate?: Partial<GateTiming>; evictionGraceMs?: number; tunnel?: TunnelRuntime; tunnelPort?: number; launchDefaults?: LaunchDefaults; now?: () => number }) {
+  constructor(private readonly options: { port: number; listenHost?: string; publicDir?: string; uploadsDir?: string; idleTimeoutMs?: number; wsBackpressureBytes?: number; screenshotTimeoutMs?: number; uiTreeTimeoutMs?: number; trustedProxies?: string[]; corsOrigins?: string[]; tls?: { cert: string; key: string }; agentGraceMs?: number; pendingBootTtlMs?: number; bootGate?: Partial<GateTiming>; evictionGraceMs?: number; tunnel?: TunnelRuntime; tunnelPort?: number; launchDefaults?: LaunchDefaults; now?: () => number }) {
     // 0 on both sides is two ephemeral ports, which is what the tests ask for.
     if (options.tunnelPort !== undefined && options.tunnelPort !== 0 && options.tunnelPort === options.port) {
       throw new Error(`The tunnel port (${options.tunnelPort}) must differ from the relay port. Set TAPFLOW_TUNNEL_PORT to another port.`)
@@ -758,7 +758,7 @@ export class RelayServer {
     // comments
     this.router.get('/api/v1/comments', handleListComments)
     this.router.post('/api/v1/comments', (req, res) => handleCreateComment(req, res, u))
-    this.router.delete('/api/v1/comments/:id', handleDeleteComment)
+    this.router.delete('/api/v1/comments/:id', (req, res, params) => handleDeleteComment(req, res, params, u))
 
     // team
     this.router.get('/api/v1/team/members', handleListMembers)
@@ -925,6 +925,8 @@ export class RelayServer {
     }
     // Before the first purge or write: no write in flight survived the last process.
     releaseStaleVideoReservations()
+    // Here and never on the daily tick: a comment's file is written before its row (see the function).
+    sweepOrphanCommentAttachments(this.uploadsDir)
     purgeBuildsAndRuns()
     this.purgeBuildsTimer = setInterval(purgeBuildsAndRuns, 24 * 60 * 60 * 1000)
     this.purgeBuildsTimer.unref()
@@ -956,7 +958,14 @@ export class RelayServer {
       })
       // Bind dual-stack (IPv4 + IPv6). A bare listen(port) binds IPv6-only on some
       // macOS/node setups, so LAN agents connecting over IPv4 (ws://<ipv4>:port) time out.
-      this.httpServer.listen({ port: this.options.port, host: '::', ipv6Only: false }, () => resolve())
+      // `listenHost` is for tests: on macOS another process may still bind 127.0.0.1 on a port held
+      // dual-stack, and then takes every connection to 127.0.0.1 (a stray 404 from someone else's server).
+      // A relay bound to 127.0.0.1 itself makes that second bind fail with EADDRINUSE.
+      const { listenHost } = this.options
+      this.httpServer.listen(
+        listenHost ? { port: this.options.port, host: listenHost } : { port: this.options.port, host: '::', ipv6Only: false },
+        () => resolve(),
+      )
     }).then(() => this.listenTunnel())
   }
 

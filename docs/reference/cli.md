@@ -42,7 +42,7 @@ Commands that talk to a relay do not all pick its address the same way. `--relay
 | `flow run` | `ws://localhost:4000`. Neither `relay.url` nor `TAPFLOW_RELAY_URL` is read. |
 | `token set`, `token status` | `TAPFLOW_RELAY_URL`, else `ws://localhost:4000`. `relay.url` is not read. |
 
-`status` uses `wss://` for this machine when the config has a `tls` section. `admin init` and `logs` turn a `ws://` address into `http://` and `wss://` into `https://`.
+`status` uses `wss://` for this machine when the config has a `tls` section. `admin init` and `logs` turn a `ws://` address into `http://` and `wss://` into `https://`. When they fall back to this machine (`logs` always does; `admin init` only without `relay.url`), the address is `https://localhost:<port>` if the config has a `tls` section and `http://localhost:<port>` otherwise.
 
 ## `tapflow doctor`
 
@@ -88,7 +88,7 @@ tapflow setup android
 |--------|-------------|
 | `[platform]` | `ios` or `android`. Omitted: iOS on macOS, Android when `adb` is found. On macOS or Windows without `adb`, an interactive terminal is asked whether to set up Android too. |
 
-Setup asks before each install, and only in an interactive terminal (stdin and stdout both terminals). Anywhere else it installs nothing and lists what is missing. On macOS and Linux it installs Homebrew first when it is missing; on Windows it does not use Homebrew.
+Setup asks before installing Homebrew, the JDK, an iOS simulator runtime and the network filter, before the Xcode steps that need sudo, before requesting audio permission, and before creating Android emulators, and installs only in an interactive terminal (stdin and stdout both terminals). The Android SDK tools and packages are installed without asking, and their licenses accepted. Anywhere else it installs nothing and lists what is missing. On macOS and Linux it installs Homebrew first when it is missing; on Windows it does not use Homebrew.
 
 - **iOS**: opens the App Store page for Xcode and waits, then selects Xcode, accepts the license and runs its first launch (`sudo`), downloads an iOS simulator runtime, asks for the audio recording permission, and installs the network filter.
 - **Android on macOS and Linux**: installs a JDK, installs an SDK at `~/Library/Android/sdk` (command-line tools, platform-tools, the emulator and a system image, without Android Studio), and creates the AVDs `tapflow-compact`, `tapflow-phone`, `tapflow-large` and `tapflow-tablet`. When any AVD already exists, it creates none.
@@ -164,7 +164,7 @@ tapflow admin init
 
 The relay must be running. The command asks for an email and a password of at least 8 characters, so it needs an interactive terminal; without one (in CI, for example) it exits with `1`.
 
-The relay creates the first account only for a request from its own machine (localhost), so run the command on the relay host. A relay that refuses the request answers `403`, and the CLI then prints `Already initialized` even when the refusal was because the request came from another machine. On a relay host whose `relay.url` names another address, pass `--relay http://localhost:<port>`. The command cannot create the account on a relay that serves HTTPS: without `relay.url` it sends plain HTTP to this machine, which that relay does not answer; `--relay https://localhost:<port>` fails the certificate check, because the certificate does not name `localhost`; and the relay's own domain is not this machine, so the relay refuses it. Open `https://localhost:<port>/setup` in a browser on the relay host instead, past the name warning. In a Docker container, which has no CLI, use [Create the first Admin account in a Docker container](/reference/configuration#create-the-first-admin-account-in-a-docker-container-tapflow-admin-email).
+The relay creates the first account only for a request from its own machine (localhost), so run the command on the relay host. The CLI shows **Already initialized** when the relay says an Admin account exists. For other `403` responses, it shows **Initialization refused** with the relay's reason when available. On a relay host whose `relay.url` names another address, pass `--relay https://localhost:<port>` when the config has a `tls` section (the relay serves HTTPS only), and `--relay http://localhost:<port>` otherwise. The default address is `https://localhost:<port>` for a relay with a `tls` section, but only when `relay.url` is empty: a `relay.url` is always used as it is. Over a loopback address (`localhost`, `127.0.0.1` or `[::1]`) the command does not check the relay's certificate; any other address is checked. Do not use the relay's own domain from this machine: it is not this machine, so the relay refuses it. In a Docker container, which has no CLI, use [Create the first Admin account in a Docker container](/reference/configuration#create-the-first-admin-account-in-a-docker-container-tapflow-admin-email).
 
 ```text
 ◇  Admin email
@@ -332,10 +332,10 @@ tapflow logs
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--relay <url>` | `http://localhost:<local.port>` | The relay on this machine. Set it when the relay runs on another port. `relay.url` is not read. |
+| `--relay <url>` | `http://localhost:<local.port>`, or `https://localhost:<local.port>` when the config has a `tls` section | The relay on this machine. Set it when the relay runs on another port. `relay.url` is not read. |
 | `--lines <n>` | `100` | Number of entries to show, at most 500 |
 
-The relay shows these entries only to its own host, so run the command there. It cannot read a relay that serves HTTPS: by default it sends plain HTTP, which that relay does not answer, and `--relay https://localhost:<port>` fails the certificate check, because the certificate does not name `localhost`. Read the terminal or service output instead. From another machine it gets `403`, and the CLI says what to run on the relay host instead. Under Docker, a CLI outside the container counts as another machine; use `docker compose logs relay`. Exits with `1` when the relay cannot be reached or refuses.
+The relay shows these entries only to its own host, so run the command there. On a relay that serves HTTPS it connects to `https://localhost:<port>` and, over a loopback address (`localhost`, `127.0.0.1` or `[::1]`), does not check the relay's certificate; any other address is checked. From another machine it gets `403`, and the CLI says what to run on the relay host instead. Under Docker, a CLI outside the container counts as another machine; use `docker compose logs relay`. Exits with `1` when the relay cannot be reached or refuses.
 
 ## `tapflow flow run`
 

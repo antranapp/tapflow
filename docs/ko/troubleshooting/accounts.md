@@ -1,20 +1,18 @@
 ---
 title: 로그인과 계정
-description: "Already initialized를 출력하는 tapflow admin init, 실패하거나 잠긴 로그인, 만료되거나 거부된 초대 및 비밀번호 재설정 링크, 업그레이드 후 로그아웃, 작동하지 않는 토큰, 대소문자만 다른 계정을 다룹니다."
+description: "tapflow admin init으로 첫 계정을 만들지 못한 경우, 실패하거나 잠긴 로그인, 만료되거나 거부된 초대 및 비밀번호 재설정 링크, 업그레이드 후 로그아웃, 작동하지 않는 토큰, 대소문자만 다른 계정을 다룹니다."
 ---
 
 # 로그인과 계정
 
 첫 Admin 계정 만들기, 로그인, 초대 및 비밀번호 재설정 링크, 작동하지 않는 토큰의 문제 해결 방법을 안내합니다. 팀원을 초대하고 관리하는 방법은 [팀·역할·토큰](/ko/operate/team-and-roles)을 참고하세요.
 
-## `tapflow admin init`이 Already initialized를 출력함 {#tapflow-admin-init-fails-already-initialized}
+## `tapflow admin init`으로 첫 계정을 만들 수 없음 {#tapflow-admin-init-fails-already-initialized}
 
 <a id="tapflow-admin-init-실패-already-initialized"></a>
 
-원인은 두 가지이며 명령은 두 경우 모두 같은 메시지를 표시합니다.
-
-- **릴레이에 이미 Admin 계정이 있습니다.** 로그인한 뒤 **Settings → Team**에서 팀원을 초대하세요.
-- **릴레이 호스트에서 명령을 실행하지 않았습니다.** 릴레이는 릴레이 호스트의 `localhost`로 들어온 요청에만 첫 계정을 만들므로 같은 호스트라도 LAN 주소로 보낸 요청은 거부됩니다. 릴레이 호스트에서 `tapflow admin init`을 실행하세요. Docker에서 실행하는 릴레이에는 `tapflow` 명령이 없습니다. `TAPFLOW_ADMIN_EMAIL`과 `TAPFLOW_ADMIN_PASSWORD`를 설정하고 컨테이너를 다시 만들면 릴레이가 시작하면서 계정을 만듭니다([릴레이 시작](/ko/operate/docker#start-the-relay)).
+- **Already initialized**는 이미 Admin 계정이 있다는 뜻입니다. 로그인한 뒤 **Settings → Team**에서 팀원을 초대하세요.
+- **Initialization refused**는 초기화 요청이 거부됐다는 뜻입니다. 릴레이가 보낸 사유가 있으면 함께 표시됩니다. localhost에서 실행하라는 안내가 나오면 릴레이 호스트에서 `tapflow admin init`을 실행하고 루프백 주소를 사용하세요. Docker에서 실행하는 릴레이에는 `tapflow` 명령이 없습니다. `TAPFLOW_ADMIN_EMAIL`과 `TAPFLOW_ADMIN_PASSWORD`를 설정하고 컨테이너를 다시 만들면 릴레이가 시작하면서 계정을 만듭니다([릴레이 시작](/ko/operate/docker#start-the-relay)).
 
 ## 로그인에 실패함 {#sign-in-fails}
 

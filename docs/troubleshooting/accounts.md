@@ -1,18 +1,16 @@
 ---
 title: Sign-in & accounts
-description: "tapflow admin init reporting Already initialized, a sign-in that fails or is locked, an invitation or password reset link that has expired or is refused, being signed out after an upgrade, tokens that stopped working, and accounts that differ only in letter case."
+description: "tapflow admin init refusing to create the first account, a sign-in that fails or is locked, an invitation or password reset link that has expired or is refused, being signed out after an upgrade, tokens that stopped working, and accounts that differ only in letter case."
 ---
 
 # Sign-in & accounts
 
 Fixes for creating the first Admin account, signing in, invitation and password reset links, and tokens that stopped working. Inviting teammates and managing members is in [Team, roles & tokens](/operate/team-and-roles).
 
-## `tapflow admin init` says Already initialized {#tapflow-admin-init-fails-already-initialized}
+## `tapflow admin init` cannot create the first account {#tapflow-admin-init-fails-already-initialized}
 
-There are two causes, and the command shows the same message for both:
-
-- **An Admin account already exists on the relay.** Sign in, and invite teammates from **Settings → Team**.
-- **The command did not run on the relay host.** The relay creates the first account only for a request to `localhost` on the relay host, so a request to the host's LAN address is refused too. Run `tapflow admin init` on the relay host. A relay in Docker has no `tapflow` command: set `TAPFLOW_ADMIN_EMAIL` and `TAPFLOW_ADMIN_PASSWORD` and recreate the container, and the relay creates the account as it starts ([Start the relay](/operate/docker#start-the-relay)).
+- **Already initialized** means an Admin account already exists. Sign in and invite teammates from **Settings → Team**.
+- **Initialization refused** shows the relay's reason when available. If the relay asks you to use localhost, run `tapflow admin init` on the relay host and use its loopback address. A relay in Docker has no `tapflow` command: set `TAPFLOW_ADMIN_EMAIL` and `TAPFLOW_ADMIN_PASSWORD` and recreate the container, and the relay creates the account as it starts ([Start the relay](/operate/docker#start-the-relay)).
 
 ## Sign-in fails {#sign-in-fails}
 
