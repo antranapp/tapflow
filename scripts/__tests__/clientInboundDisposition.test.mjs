@@ -120,8 +120,8 @@ describe('both clients declare what they do with every browser-inbound message',
         // pair (S5). 42 with the keyboard-set pair (#1135), 44 with the run-reset pair (#1139). 45 adds
         // `app:log` for the QA log viewer, 46 `app:log:run`, its watch's run boundaries. 49 with MCP Flow Capture's
         // observation (L6a): `capture:observe-done`, `-error` and `capture:observation`. 50 with `runner:refused`. 56 with
-        // the six `share:*` replies, which only a dashboard in a shared session is sent.
-        expect(table.size).toBe(56)
+        // the six `share:*` replies. 58 adds the two capture watch events.
+        expect(table.size).toBe(58)
       })
 
       it('every entry is exactly one of settles / does / ignored', () => {

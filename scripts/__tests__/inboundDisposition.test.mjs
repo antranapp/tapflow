@@ -71,8 +71,8 @@ describe('inbound disposition', () => {
     // `device:boot-waiting` (L2). 40 with the lease pair (S5), which the dashboard never asks for. 42 with the
     // keyboard-set pair (#1135), 44 with the run-reset pair (#1139). 45 adds `app:log`, 46 `app:log:run`. 49 with
     // MCP Flow Capture's observation (L6a), which only an MCP holder is ever sent. 50 with `runner:refused`, which only
-    // a runner-token socket is sent. 56 with the six `share:*` replies of a shared session.
-    expect(table_entries.size).toBe(56)
+    // a runner-token socket is sent. 56 with the six `share:*` replies, and 58 with the two capture watch events.
+    expect(table_entries.size).toBe(58)
   })
 
   it('every entry is exactly one of at / ignored', () => {

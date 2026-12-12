@@ -139,6 +139,47 @@ heavy layout) would paste the restored contents and the input would still answer
 guard, so a write that fails after the device took it is put back too, and a sentinel a `clipboard:read` gave up
 restoring is not put back.
 
+### Typing checks the field, because iOS 27 refuses a late paste (#1398)
+
+On iOS 27 the first `input:type` after an app launched answered done with the field empty, 6 of 6 cold trials (Mac
+mini, Xcode 27.1, iOS 27.0). Diagnosed on the device, in order: restoring the pasteboard was not it (the field stayed
+empty with the restore off and the text still on the pasteboard), and a lost first key was not it (a key sent first
+changed nothing). `pasted`'s log names the cause: the app's first focus on a field keeps its main thread busy for
+1-12 s while its keyboard scene comes up, the chord is handled that late, and the app's first paste needs a fresh
+authentication — `AuthMessageAuthentic` then `AuthenticationMessageTooOld`, "Operation not authorized". Every later
+paste in that process passes without the check, which is why the second type always landed. `simctl privacy` has no
+pasteboard service, and granting one would hide the prompt the app shows real users anyway.
+
+So `pasteAndConfirm` (`pasteConfirm.ts`) reads the field through the app observer before and after the chord. **The
+check is what makes typing correct; the wait only makes it succeed more often:**
+- **Before the chord**, a silent app is waited for, up to `APP_READY_WAIT_MS` (4 s; the app answered after 1.0-3.5 s,
+  once 11.8 s). With the wait, the first type landed 5 of 5 when the app answered within it. An app that answered
+  nothing, before the chord or after it, is not waited for again until it answers or is launched again
+  (`pasteGaveUp`), or every type into an app started before the observer was named would spend the wait. One that
+  answered while its paste was watched is observed, and stays waited for.
+- **After the chord**, a readable field must change within `PASTE_CONFIRM_MS`, or the input fails with "could not
+  confirm". When the app was silent before the chord, the text is looked for instead, since there is no value to compare,
+  and that can be wrong both ways: a field that reformats what is typed reads as not landed, and one that already held
+  the text reads as landed. An app silent after the chord fails too, whether or not it answered before it (twice in
+  twelve trials the app stayed busy that long and the field was empty). A field that already held exactly the text is
+  left unchecked when it does not change: a capture replay's `replace` selects all and pastes, so a paste that landed
+  changes nothing there. A secure field, no focus, or an app not in front is left unchecked and answers done.
+- **The chord is sent once.** A paste handled late still lands (2.6 s after the chord, measured), so a second chord
+  could type the text twice. What to do after "could not confirm" is the caller's: the MCP server's instructions say to
+  read before repeating.
+- **The budget is the clients'.** mcp-server and flow-runner wait 15 s for a type. Each window can overrun by one read,
+  and a silent read costs its 1.5 s deadline plus a `launchctl` check, so the two windows take about 9-11 s at worst,
+  plus the pasteboard calls. On a loaded host a client can time out first and report its own timeout.
+- **An unconfirmed type carries `reason: 'unconfirmed'`** (`PasteUnconfirmedError`), and only it: every other type
+  failure (a rejected pasteboard write, a dropped chord) still has none, which clients read as nothing delivered. Without
+  it flow-runner read "could not confirm" as a refusal (`channel-unavailable`), and a capture's replay sent a
+  key-recorded step's keys on top of a paste that may still land. Now it is flow-runner's `InputUnconfirmedError`
+  (no key fallback; the environment's failure, as a lost ack is) and the MCP server's "Could not confirm the input
+  reached the device" (a capture counts it among the inputs it could not confirm).
+
+A paste that lands needs no settle time before the restore: the app has read the pasteboard. `PASTE_SETTLE_MS` (the section above) is
+for the unchecked cases.
+
 ### The keyboard language a device was left in (#1134)
 
 A device keeps the keyboard language a tester switched to — Caps Lock switches it on a device with two keyboards —
@@ -220,8 +261,22 @@ For a relay that announced `'device-updates'`, `DeviceListWatcher` (agent-core) 
 `--device` filter, form factors and the multi-panel exclusion cannot differ between them. **A re-read only adds to
 what it knows about device types**: it asks `integratedPanelCounts` only about a type it has not seen, because that
 call reads a plist it cannot open as one panel, and asking again could drop a Duo in use onto the Indigo path. A
-connect still re-reads every type, as before. `agent:devices-applied` is the one relay message with no `sessionId`,
+connect still re-reads every type, as before. The form-factor lookup is likewise asked only about a type it has not
+asked about, answered or not: a watchOS or tvOS type never gets a form factor, and asking by "has none" looked the
+types up again on every read. `agent:devices-applied` is the one relay message with no `sessionId`,
 so it is handled before the filter that drops those.
+
+**A simulator quit outside tapflow ends its screen stream** (#1410). **The framebuffer surface outlives the device**:
+a capture helper that never asked went on sending the last picture after the shutdown (measured 75 s and counting,
+about 3.3 MB/s of JPEG, iOS 26.4), so the agent, the relay and every viewer took a dead device for a live one, and the
+relay ignored the list's `shutdown` because the device was streaming. So the helper reads its SimDevice's `state`
+before its first frame and once a second after, and exits when it is not booted. `pump` restarts it, the restart
+exits before a frame, and after a run with no frame `pump` asks simctl: a device listed `shutdown` has its stream
+ended, what runs against it stopped as on tapflow's own shutdown, its socket closed — which the relay takes as the
+stream gone — and the list sent at the next read (`DeviceListWatcher.sendNext`), since the `shutdown` listed while the
+socket was open was dropped. A failed read or a status still changing (`Shutting Down` reads `unknown`) keeps
+restarting. Measured end to end: the helper exits within a second of `simctl shutdown`, the stream ends when simctl
+lists the device down (about 4 s), and the relay lists it `shutdown` at the next read.
 
 App logs use a `simctl spawn ... log stream --level debug` child after a successful app launch, scoped by the launched
 host PID and installed app executable path so a recycled PID from another app cannot match. The `DeviceState` owns it;
@@ -235,6 +290,7 @@ only to a relay advertising `'app-logs'`.
 - Do not expose iOS-specific methods as public API if they are not in the `DeviceAgent` interface.
 - Do not reintroduce SCStream/ScreenCaptureKit — geometry coordinate mismatches cause double-frame issues.
 - Do not stream JPEG frames over WebRTC DataChannel — the channel silently closes on large messages (~236KB+; details in "WebSocket Binary streaming — transport choice" below).
+- Do not add a timer, a poll or a recursive `setTimeout` loop, or another process to one that exists, without its entry in [periodic-work.json](../../contributing/periodic-work.json): a marker, what one run starts, and for an always-on one the budget line. A test holds the file to the code: [periodic-work.md](../../contributing/periodic-work.md).
 - Do not run a child process synchronously on a timer or a poll (`execFileSync`, `spawnSync`). The audio poll and the resource report each did, and a drag stuttered at their interval: [agent-event-loop-blocking.md](../../contributing/agent-event-loop-blocking.md).
 
 ---
@@ -415,7 +471,7 @@ The iOS UI tree comes from a resident **XCUITest runner** that runs *inside* the
 - Source: `xctest-runner/` — xcodegen `project.yml` → **committed `.xcodeproj`** (no xcodegen at runtime).
   - `TreeHost` — minimal host app the UI-test target attaches to.
   - `TreeRunner` — the UI-test target: `TreeServer.swift` opens an `NWListener` HTTP server; `TreeServerTest.swift` starts it and blocks so the process stays resident.
-- Protocol: `GET /health` → the token the host passed (readiness, and proof the runner is ours); `GET /tree?bundleId=<id>` → the app's `XCUIApplication.debugDescription` (text); `GET /field?bundleId=<id>` → the keyboard-focused text field as JSON (Flow Capture, #1135), or `{reason}` when there is none, more than one, or no app. **The tree's `value:` is not a field's value**: debugDescription prints it unquoted and cuts it at 18 characters (measured), so `/field` reads `XCUIElement.value` itself — whole, commas and Hangul still composing included, 40–90 ms against the tree's 0.2–0.5 s. A secure field's value never leaves the runner (it reads `•••`, and its length is a secret too), and an empty UIKit field, which echoes its placeholder as its value, comes back empty. `XCUITreeReader.readField` parses it and never logs the body. `GET /reach?bundleId=<id>&targets=<base64 JSON>` (#1125) answers where a touch meant for each element lands: the element is found again by identifier or label and the nearest clipped frame, `isHittable` decides covered, and the private `hitPointCoordinate` gives the point — **in the device's portrait coordinates even for a landscape app** (measured: (0.4805, 0.5) tapped there hit the row), so it is sent to the touch path as it is. Apple's hit test does not see an overlay with no accessibility node (a plain UIView scrim reads hittable, by design); a Capture flow's `expect` is what catches the tap it takes. ~130 ms per element, measured on Xcode 26.6 and 27.1. The simulator shares `localhost` with the host (WDA pattern), so the host reaches the in-simulator server directly.
+- Protocol: `GET /health` → the token the host passed (readiness, and proof the runner is ours); `GET /tree?bundleId=<id>` → the app's `XCUIApplication.debugDescription` (text); `GET /field?bundleId=<id>` → the keyboard-focused text field as JSON (Flow Capture, #1135), or `{reason}` when there is none, more than one, or no app. **The tree's `value:` is not a field's value**: debugDescription prints it unquoted and cuts it at 18 characters (measured), so `/field` reads `XCUIElement.value` itself — whole, commas and Hangul still composing included, 40–90 ms against the tree's 0.2–0.5 s. A secure field's value never leaves the runner (it reads `•••`, and its length is a secret too), and an empty UIKit field, which echoes its placeholder as its value, comes back empty. `XCUITreeReader.readField` parses it and never logs the body. `GET /reach?bundleId=<id>&targets=<base64 JSON>` (#1125) answers where a touch meant for each element lands: the element is found again by identifier or label, narrowed to the type the client read it as (`rawRole`; a web link is a `Link` and a `StaticText` with one label and frame, #1420), and the nearest clipped frame, `isHittable` decides covered, and the private `hitPointCoordinate` gives the point — **in the device's portrait coordinates even for a landscape app** (measured: (0.4805, 0.5) tapped there hit the row), so it is sent to the touch path as it is. Apple's hit test does not see an overlay with no accessibility node (a plain UIView scrim reads hittable, by design); a Capture flow's `expect` is what catches the tap it takes. ~130 ms per element, measured on Xcode 26.6 and 27.1. The simulator shares `localhost` with the host (WDA pattern), so the host reaches the in-simulator server directly.
 - **One runner per simulator, on a port the runner picks.** The host passes `TEST_RUNNER_TAPFLOW_TREE_PORT=0` and `TEST_RUNNER_TAPFLOW_TREE_TOKEN` (xcodebuild strips the prefix; without it nothing arrives). The runner prints `TAPFLOW_TREE_READY port=<n>` once it is listening, and the host reads that line from xcodebuild's stdout (so no `-quiet`, and the pipe is drained for the runner's life), then requires `/health` to answer with its token. A fixed port let a runner that lost its port still look ready, while another simulator's runner answered every request: measured, not theoretical.
 - `XCUITreeReader.ts` builds the runner (`build-for-testing`, cached under `xctest-runner/build/`, gitignored) and rebuilds when `build/tapflow-runner.stamp` no longer matches the runner sources, the checked-in project and `xcodebuild -version`. It launches one runner per device (`test-without-building`, resident), then fetches `/tree` from that device's port. Faults on one device (a refused read, a start that never answered) drop only that device's runner. `xcuiTree.ts` parses the debugDescription text into the unified schema — kept a **pure function** so it stays unit-testable against the `xcuiTree.test.ts` fixture (Open Q9: a future Xcode format change fails there).
 - Queries by bundleId: the reader needs the foreground app's bundleId, tracked in `IOSAgent.lastBundleIds` on `app:launch` and on a successful `app:install` (a person may open the app from its home-screen icon rather than with Launch) — deliberately outside `DeviceState`, so it survives a relay reconnect that rebuilds that map. `readUITree` throws an actionable `PlatformError` if no app has been launched — never a silent empty tree.

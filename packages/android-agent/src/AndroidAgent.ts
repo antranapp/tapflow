@@ -26,6 +26,7 @@ import {
 } from '@tapflowio/agent-core'
 import {
   createResourceSampler,
+  RESOURCE_REPORT_INTERVAL_MS,
   registerStreamWs,
   disableNagle,
   createKeyframeAwareSender,
@@ -728,7 +729,8 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
             } catch { /* ignore malformed */ }
           })
           void this.reportResources()
-          this.resourcesTimer = setInterval(() => { void this.reportResources() }, 5000)
+          // periodic: resources
+          this.resourcesTimer = setInterval(() => { void this.reportResources() }, RESOURCE_REPORT_INTERVAL_MS)
           // Only a relay that said it takes `agent:devices`; see the same line in IOSAgent.
           if (Array.isArray(msg.features) && msg.features.includes('device-updates')) this.deviceWatcher.start(offered)
           // A relay from before #1214 logs every `capture:landed` as unknown: sent only to one that said it takes them.
@@ -908,6 +910,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
       ? `relay disconnected (${describeRelayLoss(loss)}) — reconnecting in ${delay / 1000}s (attempt ${this._reconnectAttempt})`
       : `reconnecting in ${delay / 1000}s (attempt ${this._reconnectAttempt})`)
 
+    // periodic: relay-reconnect
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null
       if (this._stopping || !this.relayUrl) return
@@ -1537,6 +1540,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
    *  moved. See `SCREEN_WATCH_INTERVAL_MS` for why this is a poll rather than a one-shot read. */
   private watchScreen(state: DeviceState, serial: string, skin: SkinRotation, owns: () => boolean = () => true): void {
     if (state.screenWatch) clearInterval(state.screenWatch)
+    // periodic: android-screen-watch
     state.screenWatch = setInterval(() => {
       // A reconcile may still be running from a fold; skipping a tick is free, since the next one
       // is two seconds away and the fold's own reconcile is doing the same work.
@@ -1969,6 +1973,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     // Opt-in throughput baseline (TAPFLOW_STREAM_METRICS=1): logs fps/KB·s/drop every 5s, so the
     // Android source rate can be compared against the relay→browser drop logs and the iOS agent.
     const metrics = process.env.TAPFLOW_STREAM_METRICS === '1' ? createThroughputSampler() : null
+    // periodic: stream-metrics
     const metricsTimer = metrics
       ? setInterval(() => {
           const s = metrics.sample()

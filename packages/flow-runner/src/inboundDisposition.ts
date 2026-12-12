@@ -121,6 +121,8 @@ export const INBOUND_DISPOSITION = {
   'share:presence': { ignored: 'Sent only to a shared session\'s participants; this client never shares.' },
   'share:peer-cursor': { ignored: 'Sent only to a shared session\'s participants; this client never shares.' },
   'share:ended': { ignored: 'Sent only to a shared session\'s participants; this client never shares.' },
+  'watch:capture-phase': { ignored: 'Sent only to a watching socket; this client never watches.' },
+  'watch:capturing': { ignored: 'Sent only to a watching socket; this client never watches.' },
   'capture:observe-done': { ignored: 'Answers `capture:observe`, which only an MCP client sends (L6a); a flow run is never observed.' },
   'capture:observe-error': { ignored: 'Answers `capture:observe`, which only an MCP client sends (L6a).' },
   'capture:observation': { ignored: 'Sent only to an MCP holder that armed observation (L6a); a flow run never does.' },

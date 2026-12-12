@@ -3,11 +3,11 @@ import type { ChromePayload, LaunchApplied, LaunchOptions, ReachResult } from '@
 import { EXPECTING_STEPS, type Flow, type KeyModifier, type Selector, type Step, type ScrollDirection, type Viewport } from './schema.js'
 import { describeAnchor, effectPending, EffectWatch, judgeEffect, type StepExpect } from './effect.js'
 import { matchSelector } from './selector.js'
-import { suggestSelectors, type SelectorSuggestion } from './suggest.js'
+import { selectorFor, suggestSelectors, type SelectorSuggestion } from './suggest.js'
 import { DeviceLacksError, EnvironmentStepError, isEnvironmentStepFailure, markEnvironmentFailure, TransientQueryError } from './errors.js'
 import {
-  InputRefusedError, RelayClosedError, RelayUnavailableError, RequestTimeoutError, SessionEndedError, SessionLeftError,
-  SessionUnavailableError,
+  InputRefusedError, InputUnconfirmedError, RelayClosedError, RelayUnavailableError, RequestTimeoutError, SessionEndedError,
+  SessionLeftError, SessionUnavailableError,
 } from './sessionErrors.js'
 
 /** Failures the session channel builds from what the relay said, which never quote what was typed. */
@@ -89,6 +89,12 @@ export interface EngineOptions {
    */
   platform?: string
   /**
+   * Name each element a `tapOn` or `longPressOn` touched the way Flow Capture names a person's touch (`selectorFor`), on
+   * the screen the step found it in (`StepResult.named`). For MCP Flow Capture's Verify, which names an agent's taps from
+   * a reset device as Manual's Match does; the names are replayed before a flow is saved with them.
+   */
+  nameTouches?: boolean
+  /**
    * The values `inputText: { secret: NAME }` types, by name. Only what the caller chose to give: the CLI the names its
    * `--secret` flags declare, `run_flow` none — a server's own environment holds its relay token, and a flow an agent
    * wrote must not be able to type that into a field it can read back. A flow naming a secret it was not given is
@@ -123,6 +129,9 @@ export interface StepResult {
   /** On a step with an `expect`: `confirmed`, the screen changed as it did when the flow was made; `failed`, it did not,
    *  and the step failed on it. */
   effect?: 'confirmed' | 'failed'
+  /** With `nameTouches`, on a passed `tapOn` or `longPressOn`: the element it touched, named as Flow Capture names one on
+   *  the screen the step found it in. Absent when no form selects that element alone there. */
+  named?: Selector
   /** With `observeEffects`, on a touch step: what the touch was seen to do, `null` when nothing that may be an anchor
    *  changed. Absent when the screen could not be read around it. */
   observed?: StepExpect | null
@@ -1092,7 +1101,9 @@ async function executeStep(
         // A driver's failure may quote what it typed (adb's did, in argv): said again here with the name only, and
         // classified as the original was. What the relay said about the session is kept: those messages are built by
         // the channel and carry no text. An agent's refusal is not, since an older agent's could quote it.
+        // Unconfirmed: by name only, since its message carries the agent's prose.
         const cause = e instanceof InputRefusedError ? ` (${e.reason})`
+          : e instanceof InputUnconfirmedError ? ' (not confirmed; it may still have landed)'
           : SESSION_FAILURES.some((C) => e instanceof C) ? `: ${(e as Error).message}` : ''
         const failure = new Error(`typing the secret ${step.name} failed${cause}`)
         throw isEnvironmentStepFailure(e) ? markEnvironmentFailure(failure) : failure
@@ -1287,7 +1298,9 @@ export async function runFlow(flow: Flow, driver: FlowDriver, options: EngineOpt
       }
       // Known only once the launch answers, so the start mark carries the name without the relay's defaults.
       const name = step.type === 'launchApp' && applied ? describeLaunch(step.options, applied) : started
-      steps.push({ index, name, status: 'passed', durationMs: Date.now() - stepStart, ...touched() })
+      const named = options.nameTouches && (step.type === 'tapOn' || step.type === 'longPressOn') && report.screen && report.touched
+        ? selectorFor(report.screen, report.touched) : null
+      steps.push({ index, name, status: 'passed', durationMs: Date.now() - stepStart, ...touched(), ...(named ? { named } : {}) })
       options.onStep?.({ index, name, phase: 'end', status: 'passed' })
     } catch (e) {
       const name = started
