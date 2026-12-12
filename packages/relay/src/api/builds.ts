@@ -626,8 +626,8 @@ export async function ingestBuildFile(
   savedPath: string,
   originalName: string,
   fields: IngestFields,
-  uploader: number | { runnerId: number },
-): Promise<{ status: number; body: unknown }> {
+  uploader: number | { runnerId: number; canPersist: () => boolean },
+): Promise<{ status: number; body: unknown } | undefined> {
   const reply = (status: number, body: unknown) => ({ status, body })
   // A runner's build is a scratch build: kept a day, out of App Center, never an app's latest build, and attributed to
   // the runner rather than to a person.
@@ -699,6 +699,11 @@ export async function ingestBuildFile(
     // Not the label: it is a note on the build, and naming an app after "staging" is how the two used to mix (#1084).
     const appName = resolvedAppName ?? stripArchiveExt(originalName)
 
+    // Archive checks can await. Recheck the runner immediately before the synchronous transaction.
+    if (typeof uploader !== 'number' && !uploader.canPersist()) {
+      unlinkSafe(savedPath, 'runner revoked during build validation')
+      return
+    }
     const db = getDb()
     const filePath = savedPath
     // Routing can add an ID and widen the app's platform before the build row goes in; one transaction, so a failed
@@ -725,7 +730,13 @@ export async function ingestBuildFile(
       `).run(route.appId, versionName, buildNumber, overrideOf(versionInput, versionName), overrideOf(buildInput, buildNumber),
         bundleId, status, filePath, label, label, userId, platform,
         runnerId === null ? 0 : 1, runnerId, runnerId === null ? 0 : 1)
-      return { kind: 'inserted' as const, buildId: result.lastInsertRowid }
+      const build = db.prepare(`
+        SELECT b.id, b.app_id, ap.name, b.version_name, b.build_number, b.binary_version_name, b.binary_build_number,
+               b.version_label, b.bundle_id, b.status_label, b.platform, b.uploaded_at
+        FROM builds_effective b LEFT JOIN apps ap ON ap.id = b.app_id
+        WHERE b.id = ?
+      `).get(result.lastInsertRowid) as BuildRowWithBinary
+      return { kind: 'inserted' as const, body: withBinary(build) }
     })()
     if (outcome.kind === 'app-not-found') {
       unlinkSafe(savedPath, 'app not found')
@@ -743,16 +754,7 @@ export async function ingestBuildFile(
       unlinkSafe(savedPath, 'rejected upload')
       return reply(400, { error: nullBundleMessage(aaptFound) })
     }
-    const result = { lastInsertRowid: outcome.buildId }
-
-    const build = db.prepare(`
-      SELECT b.id, b.app_id, ap.name, b.version_name, b.build_number, b.binary_version_name, b.binary_build_number,
-             b.version_label, b.bundle_id, b.status_label, b.platform, b.uploaded_at
-      FROM builds_effective b LEFT JOIN apps ap ON ap.id = b.app_id
-      WHERE b.id = ?
-    `).get(result.lastInsertRowid) as BuildRowWithBinary
-
-    return reply(201, withBinary(build))
+    return reply(201, outcome.body)
   } catch (err) {
     unlinkSafe(savedPath, 'failed build ingest')
     throw err
@@ -766,7 +768,9 @@ export function handleUploadBuild(
 ): void {
   const auth = requireBuildOrRunnerAuth(req, res)
   if (!auth || (auth.runner === undefined && !assertCanWrite(res, auth.userId))) return
-  const uploader = auth.runner ? { runnerId: auth.runner.runnerId } : auth.userId
+  const uploader = auth.runner
+    ? { runnerId: auth.runner.runnerId, canPersist: () => runnerOnRequest(req, res) != null }
+    : auth.userId
 
   const bb = busboy({ headers: req.headers, limits: { fileSize: maxBuildUploadBytes() } })
   const fields: Record<string, string> = {}
@@ -818,8 +822,14 @@ export function handleUploadBuild(
     if (!savedPath) return json(res, 400, { error: 'File required' })
     // As on import: a runner revoked while its file was arriving gets no build.
     if (auth.runner && runnerOnRequest(req, res) === null) return unlinkSafe(savedPath, 'runner revoked during upload')
-    const r = await ingestBuildFile(savedPath, originalName, fields, uploader)
-    json(res, r.status, r.body)
+    try {
+      const r = await ingestBuildFile(savedPath, originalName, fields, uploader)
+      if (r) json(res, r.status, r.body)
+    } catch (err) {
+      // An uploader can be removed while their file arrives, so the transaction can fail its foreign key.
+      console.warn('[tapflow] build ingest failed', err instanceof Error ? err.message : String(err))
+      if (!res.writableEnded) json(res, 500, { error: 'Could not save the build' })
+    }
   })
 
   bb.on('error', () => json(res, 500, { error: 'Upload failed' }))
@@ -854,7 +864,9 @@ export async function handleImportBuild(
 ): Promise<void> {
   const auth = requireBuildOrRunnerAuth(req, res)
   if (!auth || (auth.runner === undefined && !assertCanWrite(res, auth.userId))) return
-  const uploader = auth.runner ? { runnerId: auth.runner.runnerId } : auth.userId
+  const uploader = auth.runner
+    ? { runnerId: auth.runner.runnerId, canPersist: () => runnerOnRequest(req, res) != null }
+    : auth.userId
   let body: ImportBody
   try {
     body = await readJson<ImportBody>(req)
@@ -902,7 +914,7 @@ export async function handleImportBuild(
       build_number: optionalText(body.build_number),
       app_id: appId,
     }, uploader)
-    json(res, r.status, r.body)
+    if (r) json(res, r.status, r.body)
   } catch (err) {
     if (!(err instanceof ImportError)) throw err
     if (!res.writableEnded && !caller.signal.aborted) json(res, err.status, { error: err.message })
