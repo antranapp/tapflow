@@ -45,6 +45,8 @@ export type InputOutcome =
   | 'not-booted'
   /** This agent holds no state for the session the message names. */
   | 'no-session'
+  /** The input may have reached the device even though the backend could not confirm it. */
+  | 'unconfirmed'
 
 const MESSAGES: Record<Exclude<InputOutcome, 'delivered'>, string> = {
   // The two that predate this vocabulary keep their exact wording — iOS emits the same strings for
@@ -56,6 +58,7 @@ const MESSAGES: Record<Exclude<InputOutcome, 'delivered'>, string> = {
   'no-session': 'no active session for this device on this agent',
   malformed: 'the input message was missing what it needs to be dispatched',
   'no-gesture': 'no gesture was in progress to complete',
+  unconfirmed: 'the input was sent and could not be confirmed; it may still land',
 }
 
 export function outcomeMessage(outcome: Exclude<InputOutcome, 'delivered'>): string {
@@ -90,5 +93,6 @@ export function wireReason(outcome: Exclude<InputOutcome, 'delivered'>): InputEr
     case 'unsupported': return 'unsupported'
     case 'malformed': return 'malformed'
     case 'no-gesture': return 'no-gesture'
+    case 'unconfirmed': return 'unconfirmed'
   }
 }

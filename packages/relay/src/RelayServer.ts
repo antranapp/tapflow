@@ -285,6 +285,19 @@ function captureHolder(session: Session): Holder {
   return { kind: session.holderKind, user: session.ownerUser }
 }
 
+/** Every reason this build knows: exhaustive, so a new one is a compile error here rather than an unknown one. */
+const INPUT_ERROR_REASONS: Record<InputErrorReason, true> = {
+  'not-booted': true, 'channel-unavailable': true, 'channel-starting': true, 'dispatch-failed': true,
+  unsupported: true, malformed: true, 'no-gesture': true, 'not-session-owner': true, unconfirmed: true,
+}
+
+/** An input error that says the input may have reached the device: `unconfirmed`, or a present reason this build does
+ *  not know, which protocol's rule reads as `unconfirmed`. Present means a non-empty string; absent is a refusal. */
+function mayHaveLanded(reason: unknown): boolean {
+  if (typeof reason !== 'string' || reason === '') return false
+  return reason === 'unconfirmed' || !Object.hasOwn(INPUT_ERROR_REASONS, reason)
+}
+
 /** One line per rejecting socket per second, at most. See `RelayServer.logInboundRejection`. */
 const REJECT_LOG_INTERVAL_MS = 1_000
 
@@ -906,6 +919,7 @@ export class RelayServer {
     this.warnDuplicateEmails()
     this.warnUnmatchedLaunchDefaults()
     purgeExpiredRecordings(this.recordingsDir)
+    // periodic: relay-purge
     this.purgeRecordingsTimer = setInterval(() => purgeExpiredRecordings(this.recordingsDir), 24 * 60 * 60 * 1000)
     this.purgeRecordingsTimer.unref()
 
@@ -913,6 +927,7 @@ export class RelayServer {
       getDb().prepare(`DELETE FROM agent_resources WHERE recorded_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-30 days')`).run()
     }
     purgeOldResources()
+    // periodic: relay-purge
     this.purgeOldResourcesTimer = setInterval(purgeOldResources, 24 * 60 * 60 * 1000)
     this.purgeOldResourcesTimer.unref()
 
@@ -928,13 +943,16 @@ export class RelayServer {
     // Here and never on the daily tick: a comment's file is written before its row (see the function).
     sweepOrphanCommentAttachments(this.uploadsDir)
     purgeBuildsAndRuns()
+    // periodic: relay-purge
     this.purgeBuildsTimer = setInterval(purgeBuildsAndRuns, 24 * 60 * 60 * 1000)
     this.purgeBuildsTimer.unref()
 
+    // periodic: relay-flush-resources
     this.flushResourcesTimer = setInterval(() => this.flushResourceBuffers(), 60_000)
     this.flushResourcesTimer.unref()
 
     this.lastSweepAt = Date.now()
+    // periodic: relay-heartbeat
     this.heartbeatTimer = setInterval(() => { this.noteLateSweep(); this.runHeartbeat() }, HEARTBEAT_MS)
     this.heartbeatTimer.unref()
     this.releaseStallWatch ??= acquireLoopStallWatch()
@@ -1906,6 +1924,16 @@ export class RelayServer {
         if (session && label && this.ownsSession(ws, session)) this.tellWatchersAction(session.id, { kind: 'label', label })
         break
       }
+      case 'session:capture-phase': {
+        // An MCP Verify's start and end (#1400), for watchers only, and stored nowhere. Only from a holder that joined
+        // as `mcp`: a passed end offers a YAML as replayed, and a dashboard or flow-runner holder never replays one.
+        // Like a label, its content is the sender's word; the YAML is logged nowhere.
+        const session = this.sessions.get(msg.sessionId)
+        if (session && session.holderKind === 'mcp' && this.ownsSession(ws, session)) {
+          this.tellWatchers(session.id, { type: 'watch:capture-phase', sessionId: session.id, at: Date.now(), phase: msg.phase })
+        }
+        break
+      }
       case 'watch:start':      this.handleWatchStart(ws, msg); break
       case 'share:open':       this.handleShareOpen(ws, msg); break
       case 'share:join':       this.handleShareJoin(ws, msg); break
@@ -2058,6 +2086,10 @@ export class RelayServer {
         this.gateEvent({ kind: 'boot-error', sessionId: msg.sessionId, requestId: msg.requestId })
         const session = this.sessions.get(msg.sessionId)
         if (session) this.undoLastBoot(session, msg.requestId)
+        // An uncorrelated one is a stream that died mid-session and could not be restarted (Android, #426): the stream
+        // is gone, and left raised this would keep the relay from taking a listed status for the device (#1410). A
+        // correlated one is left alone: it may answer a boot that a newer, ready one replaced.
+        if (session && msg.requestId === undefined) this.sessions.setReadySent(session.id, false)
         if (session?.share && session.bootArmed?.relayAttach && session.bootArmed.requestId === msg.requestId) {
           for (const participant of this.sessions.participantsOf(session.id)) {
             this.sendTo(participant, { type: 'device:boot-error', sessionId: session.id, message: String(raw.message) })
@@ -2204,7 +2236,11 @@ export class RelayServer {
         if (session?.agentSocket === ws && (msg.type === 'app:clear-state-done' || msg.type === 'app:clear-state-error')) {
           this.trackDestructive(session, 'app:clear-state', msg.requestId, 'answered')
         }
-        if (session && (msg.type === 'input:done' || msg.type === 'input:error' || msg.type === 'input:type-done' || msg.type === 'input:type-error')) {
+        // An error is a refusal unless it says the input may have landed: `unconfirmed`, or a reason this relay does not
+        // know, which protocol's rule reads the same way (a newer agent). That one records no ack, so its outcome stays
+        // unknown and Match replays it rather than skipping it as refused (#1398's follow-up).
+        if (session && (msg.type === 'input:done' || msg.type === 'input:error' || msg.type === 'input:type-done' || msg.type === 'input:type-error')
+          && !(msg.type.endsWith('error') && mayHaveLanded(raw['reason']))) {
           this.captures.recordAck(session.id, captureHolder(session), msg.requestId, msg.type.endsWith('-done') || msg.type === 'input:done')
         }
         // A failed install counts too: iOS removes the old app first, so the screen it leaves is the home screen.
@@ -2471,7 +2507,7 @@ export class RelayServer {
         // An `off` from the holder is kept even while its agent is away: the agent coming back must not be armed again
         // for a capture its client ended (pre-PR review).
         const held = this.sessions.get(msg.sessionId)
-        if (!target.ok && !msg.payload.on && held?.observe && this.ownsSession(ws, held)) held.observe = undefined
+        if (!target.ok && !msg.payload.on && held?.observe && this.ownsSession(ws, held)) this.setObserve(held, undefined)
         if (!target.ok || target.session.holderKind !== 'mcp' || target.session.owner === null) {
           this.sendTo(ws, {
             type: 'capture:observe-error', sessionId: msg.sessionId, requestId: msg.requestId,
@@ -2486,9 +2522,9 @@ export class RelayServer {
           // Armed again by the same holder keeps the touches it sent: their observations may still be on the way. Not
           // armed for an agent that cannot take it: its boots would then observe after `observing: false` said they
           // would not, and nothing would turn it off (pre-PR review).
-          if (session.observe?.owner !== owner) session.observe = { owner, sent: [] }
+          if (session.observe?.owner !== owner) this.setObserve(session, { owner, sent: [] })
         } else {
-          session.observe = undefined
+          this.setObserve(session, undefined)
         }
         if (observing) {
           session.agentSocket.send(JSON.stringify(msg))
@@ -3123,6 +3159,38 @@ export class RelayServer {
   }
 
   /**
+   * A listed status, for a device started or quit outside tapflow (#1410): otherwise `deviceStatus` stays what the
+   * register said, so a quit device's boot was charged warm and a started one was offered to a lease. Taken only while
+   * the relay is not tracking the device itself — no boot it is waiting on, no stream, no eviction within its grace —
+   * since a read taken just before one of those would undo it. A dropped status is not lost: the agent sends the list
+   * again every few minutes (`DeviceListWatcher`). `unknown` (iOS booting or shutting down, an Android read that
+   * could not place every emulator) is never taken.
+   *
+   * A quit device forgets what the relay knew of it, as `device:shutdown-done` does: its last boot (kept, a device that
+   * automation booted, quit outside tapflow and then started by a person would read as automation's and be leased), an
+   * eviction that never answered, its tier, the install (the device may be erased before it is started again), and a
+   * person's idle countdown, which has nothing left to shut down. Also when the status already reads `shutdown`: an
+   * eviction and `device:booting` both write that before the device has gone, and a warm boot that failed leaves it.
+   */
+  private applyListedStatus(s: Session, listed: string, now: number): void {
+    if (listed !== 'booted' && listed !== 'shutdown') return
+    if (listed === 'booted' && s.deviceStatus === 'booted') return
+    if (s.lastBootPending !== undefined || s.readySent) return
+    const boot = s.bootArmed
+    if (boot && this.pendingBoots.has(this.bootKey(s.id, boot.requestId))) return
+    if (s.evictingAt !== undefined && now - s.evictingAt < this.evictionGraceMs) return
+    this.sessions.updateDeviceStatus(s.id, listed)
+    if (listed === 'shutdown') {
+      s.lastBoot = undefined
+      s.lastBootExpired = undefined
+      s.evictingAt = undefined
+      this.sessions.setDeviceServiceTier(s.id, undefined)
+      this.forgetInstall(s, 'The device shut down')
+      this.sessions.settleShutdown(s.id)
+    }
+  }
+
+  /**
    * A registered agent's device list, sent when it changed (#1085). Diffed against this socket's sessions: a new
    * device gets a session, a listed one has its name, form factor and version refreshed, and one that left is removed
    * — unless someone is on it, in which case it is kept and marked, and the heartbeat removes it once nobody is
@@ -3147,10 +3215,12 @@ export class RelayServer {
     const current = this.sessions.getAllByAgentSocket(ws)
     const removed: Array<{ deviceId: string; sessionId: string }> = []
     let kept = 0
+    const now = Date.now()
     for (const s of current) {
       const report = devices.get(s.deviceId)
       if (report) {
         this.sessions.refreshDevice(s.id, report)
+        this.applyListedStatus(s, report.status, now)
         continue
       }
       s.deviceGone = true
@@ -3502,7 +3572,9 @@ export class RelayServer {
     // deliberately instead of inferring anything from a timeout.
     this.sendTo(ws, {
       type: 'session:joined', sessionId: msg.sessionId, capabilities: session.agentCapabilities ?? [],
-      ...(isAiClientKind(msg.clientKind) ? this.watchUrlField(msg.sessionId) : {}),
+      // `readySent` is the stream's own readiness (#440), and an agent that went away took its stream with it even
+      // while that flag waits for the rebind to lower it.
+      ...(isAiClientKind(msg.clientKind) ? { ...this.watchUrlField(msg.sessionId), streaming: session.readySent && !agentAway } : {}),
     })
     // A new holder can win before the old socket's close handler runs.
     if (replacesMcpHolder) this.syncInteractionHolder(session, false, true)
@@ -3890,7 +3962,7 @@ export class RelayServer {
     if (this.sessions.addWatcher(session.id, ws, session.owner) === 'full') {
       return refuse('watchers-full', 'This session already has as many watchers as it allows.')
     }
-    this.sendTo(ws, { type: 'watch:started', sessionId: session.id })
+    this.sendTo(ws, { type: 'watch:started', sessionId: session.id, capturing: session.observe !== undefined })
     // The same replay a re-joining viewer gets, for the same reason: a watch can begin mid-session.
     if (session.agentSocket.readyState !== WebSocket.OPEN) {
       this.sendTo(ws, { type: 'session:agent-away', sessionId: session.id })
@@ -4883,7 +4955,11 @@ export class RelayServer {
     return new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         this.pendingUITrees.delete(requestId)
-        json(res, 504, { error: 'UI tree query timed out — the agent may not support ui:tree:request (update the agent), or the screen never went idle' })
+        // Read again, never "update the agent" (#1399): every agent has answered `ui:tree:request` since #133
+        // (2026-07). What runs past this deadline is an iOS tree runner still starting (3 s cold, 8-9 s right after a
+        // boot, longer on a loaded Mac, far longer on its first build; it waits up to 90 s after that), alone or with
+        // an app that never settles. A ready reader on an unsettled screen answers inside it, with an error (502).
+        json(res, 504, { error: `UI tree query got no answer within ${this.uiTreeTimeoutMs / 1000} s. Right after a boot or a launch the agent's tree reader can still be starting, and an app that never settles delays it too, so read again in a few seconds.` })
         resolve()
       }, this.uiTreeTimeoutMs)
 
@@ -5004,11 +5080,22 @@ export class RelayServer {
     this.sendTo(session.browserSocket, { type: 'capture:observation', sessionId: session.id, requestId, ...what })
   }
 
+  /** Arms or disarms observation, and tells the session's watchers when that opens or closes a capture (#1400): their
+   *  page sets the holder's actions apart as Test only while one is open. Nothing is kept for them; a watch that starts
+   *  later reads `session.observe` in `watch:started`. */
+  private setObserve(session: Session, observe: Session['observe']): void {
+    const was = session.observe !== undefined
+    session.observe = observe
+    if (was !== (observe !== undefined)) {
+      this.tellWatchers(session.id, { type: 'watch:capturing', sessionId: session.id, capturing: observe !== undefined })
+    }
+  }
+
   /** The armed MCP holder is gone (it left, its socket closed, someone else joined, the session went): observation is
    *  turned off on the device, since app accessibility stays on otherwise, and nothing more is passed on (L6a). */
   private disarmObserve(session: Session): void {
     if (!session.observe) return
-    session.observe = undefined
+    this.setObserve(session, undefined)
     if (hasCapability(session.agentCapabilities, 'capture-observe') && session.agentSocket.readyState === WebSocket.OPEN) {
       this.sendTo(session.agentSocket, { type: 'capture:observe', sessionId: session.id, requestId: randomUUID(), payload: { on: false } })
       if (session.bootArmed) session.bootArmed.said = false

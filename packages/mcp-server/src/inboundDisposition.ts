@@ -140,6 +140,8 @@ export const INBOUND_DISPOSITION = {
   'share:presence': { ignored: 'Sent only to a shared session\'s participants; this client never shares.' },
   'share:peer-cursor': { ignored: 'Sent only to a shared session\'s participants; this client never shares.' },
   'share:ended': { ignored: 'Sent only to a shared session\'s participants; this client never shares.' },
+  'watch:capture-phase': { ignored: 'Sent only to a watching socket; this client never watches.' },
+  'watch:capturing': { ignored: 'Sent only to a watching socket; this client never watches.' },
   'capture:observe-done': { settles: 'observe' },
   'capture:observe-error': { settles: 'observe' },
   'capture:observation': {

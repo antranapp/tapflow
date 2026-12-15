@@ -194,8 +194,8 @@ describe('protocol message interfaces', () => {
     // `RunnerRefused`, the relay's answer to a runner-role socket sending what its role does not allow. 113 with the
     // optional host helpers: `AgentHelpersRequest` and `AgentHelpersResponse`, an admin's read or save relayed to one agent.
     // 114 adds `InteractionHolder`, the relay telling an agent whether the session has an MCP holder.
-    // 127 with session sharing: seven `share:*` requests (browser → relay) and six relay replies.
-    expect(messages.size).toBe(127)
+    // 127 with session sharing: seven `share:*` requests (browser → relay) and six relay replies. 130 adds the three Verify and capture watch messages.
+    expect(messages.size).toBe(130)
     // `InputKey` predates L1 and has always been named; it must be in here too.
     expect(messages.has('InputKey')).toBe(true)
   })

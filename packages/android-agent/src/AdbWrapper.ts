@@ -148,7 +148,7 @@ export class AdbWrapper {
   async listDevices(): Promise<Device[]> {
     const [avdNames, bootedMap] = await Promise.all([
       this.runner.listAvds(),
-      this.getBootedAvdMap(),
+      this.getBootedAvdMap().then((r) => r.booted),
     ])
 
     // Sync serial map. An emulator started outside tapflow takes a serial another had, launcher and all, and reaches
@@ -178,17 +178,29 @@ export class AdbWrapper {
     // Bounded, unlike the boot path: the watcher runs one read at a time, so a read stuck on a wedged emulator's
     // console or an offline device's shell would otherwise stop every later re-read for the life of the agent.
     const run = (...args: string[]) => this.runner.execBounded?.(PEEK_CALL_TIMEOUT_MS, ...args) ?? this.runner.exec(...args)
-    const [avdNames, bootedMap] = await Promise.all([
+    const [avdNames, { booted, unsure }] = await Promise.all([
       this.runner.listAvds(),
       this.getBootedAvdMap(run),
     ])
-    return this.describe(avdNames, bootedMap, run)
+    // **After** adb, not beside it: an emulator adb listed was running when adb read, so a process read taken later
+    // finds it unless it has since exited. Taken first, one that started in between reads as off (CodeRabbit on #1418).
+    const running = await (this.runner.runningAvds?.(PEEK_CALL_TIMEOUT_MS) ?? Promise.resolve(null))
+    // The relay takes a re-read's status as the device's (#1410), so an AVD adb did not place is `shutdown` only when
+    // no emulator process holds it. Asked on every read, not only when adb is unsure: an emulator started outside
+    // tapflow is running before adb lists it, and a `shutdown` there would send a lease to start it a second time.
+    // When the processes could not be read, a read that could not place every emulator says `unknown` for the AVDs it
+    // found off, as it did before: one may be the emulator it could not name, running, and a `shutdown` there would
+    // offer someone's device to a lease.
+    const offStatus = (avdName: string): 'shutdown' | 'unknown' =>
+      running ? (running.has(avdName) ? 'unknown' : 'shutdown') : unsure ? 'unknown' : 'shutdown'
+    return this.describe(avdNames, booted, run, offStatus)
   }
 
   private async describe(
     avdNames: string[],
     bootedMap: Map<string, string>,
     run: (...args: string[]) => Promise<string> = (...args) => this.runner.exec(...args),
+    offStatus: (avdName: string) => 'shutdown' | 'unknown' = () => 'shutdown',
   ): Promise<Device[]> {
     const serialOf = new Map([...bootedMap].map(([serial, avdName]) => [avdName, serial]))
     const devices: Device[] = []
@@ -207,7 +219,7 @@ export class AdbWrapper {
         id: avdId,
         name: avdName,
         platform: 'android',
-        status: isBooted ? 'booted' : 'shutdown',
+        status: isBooted ? 'booted' : offStatus(avdName),
         osVersion,
       })
     }
@@ -217,15 +229,23 @@ export class AdbWrapper {
 
   private async getBootedAvdMap(
     run: (...args: string[]) => Promise<string> = (...args) => this.runner.exec(...args),
-  ): Promise<Map<string, string>> {
+  ): Promise<{ booted: Map<string, string>; unsure: boolean }> {
     const result = new Map<string, string>()
+    // Whether an emulator may be running that the map leaves out: adb could not list, one was listed in another state
+    // than `device` (offline, still starting), or its AVD name could not be read.
+    // adb can keep a crashed emulator's `offline` line until its server restarts; `peekDevices` asks the emulator
+    // processes, so that line leaves only the AVDs it cannot rule out `unknown`.
+    let unsure = false
     try {
       const output = await run('devices')
-      const serials = output
+      const listed = output
         .split('\n')
         .slice(1)
         .map((l) => l.split('\t'))
-        .filter(([serial, state]) => serial?.startsWith('emulator-') && state?.trim() === 'device')
+        .filter(([serial]) => serial?.startsWith('emulator-'))
+      if (listed.some(([, state]) => state?.trim() !== 'device')) unsure = true
+      const serials = listed
+        .filter(([, state]) => state?.trim() === 'device')
         .map(([serial]) => serial.trim())
 
       await Promise.all(
@@ -234,10 +254,11 @@ export class AdbWrapper {
             .then((o) => o.split('\n')[0].trim())
             .catch(() => null)
           if (avdName) result.set(serial, avdName)
+          else unsure = true
         }),
       )
-    } catch { /* adb server not running */ }
-    return result
+    } catch { unsure = true /* adb server not running */ }
+    return { booted: result, unsure }
   }
 
   async getScreenSize(serial: string): Promise<{ width: number; height: number }> {
