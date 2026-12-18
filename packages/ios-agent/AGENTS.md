@@ -64,7 +64,7 @@ Both displayed `Tapflow 한글 QA` in a SwiftUI text field, with type acknowledg
 
 - Assume macOS only. Throw a clear error on non-macOS environments.
 - Wrap all xcrun/simctl calls in dedicated functions so they can be swapped with mocks in tests.
-- Capture frames via SimulatorKit IOSurface and stream H.264 (default) or JPEG frames as WebSocket binary messages (≤30 fps).
+- Capture frames via SimulatorKit IOSurface and stream H.264 (default) or JPEG frames as WebSocket binary messages: event-driven up to 60 fps with the serve-sim helper (default), 30 fps with the legacy one.
 - `connect` only registers devices with the relay — it never boots one. Booting is on-demand via `device:boot` (dashboard / MCP). The `deviceFilter` option (CLI `--device`) narrows which devices are exposed to the relay (parity with android-agent), not a boot target.
 - **`device:ready` means the device is up, not that the boot was accepted.** `simctl boot` returns on
   *initiation* and the device reaches `Booted` seconds later — measured 7.6s on an iPhone 17 Pro / iOS 26.5 —
@@ -431,8 +431,17 @@ cd packages/ios-agent && swiftc src/touch-helper.swift -o bin/touch-helper
 
 ### screencapture-helper interface
 
+Two helpers speak this interface, and `TAPFLOW_IOS_CAPTURE` picks one at stream start (`ScreenCaptureStreamer`):
+
+- **`serve-sim-capture-helper`** (default, `src/serve-sim-capture-helper.swift`, adapted from serve-sim, Apache-2.0).
+  The first argument is a frame-rate **cap**, `TAPFLOW_IOS_MAX_FPS` (default 60): it encodes when the simulator
+  draws, not on a timer. See "IOSurface capture — event-driven (serve-sim)" below.
+- **`screencapture-helper`** (`TAPFLOW_IOS_CAPTURE=legacy`): the 30 fps timer helper, kept for one release as the way
+  back. Any other value of the variable is the default, so a typo does not silently bring it back.
+
 ```bash
 screencapture-helper <fps> <udid|booted> [jpeg|h264] [--panel <w>x<h>]
+serve-sim-capture-helper <maxFps> <udid|booted> [jpeg|h264] [--panel <w>x<h>]
 ```
 
 Reads the `com.apple.framebuffer.display` port directly via SimulatorKit IOSurface callbacks. The 3rd arg picks the codec (default `jpeg`); `h264` uses VideoToolbox (`VTCompressionSession`, baseline, B-frames off, periodic IDR, BT.709).
@@ -448,15 +457,17 @@ Output framing (length-prefixed):
 - `TAPFLOW_IOS_CODEC` (default `h264`) — H.264 is the default on the IOSurface path; set `TAPFLOW_IOS_CODEC=jpeg` to opt out (force JPEG). H.264 also requires the browser to report it can decode it (`device:boot` `acceptH264`, from `canDecodeH264()`); old/unsupported browsers (~5%, no WebGL2) fall back to JPEG automatically (this fallback is iOS-only — see [`contributing/legacy-browser-fallback-ios-only.md`](../../contributing/legacy-browser-fallback-ios-only.md)). The MjpegStreamer fallback is always JPEG — it asks `simctl io … --type jpeg` explicitly, having
 produced PNG under a `CODEC_JPEG` stamp until that argument was added. No in-repo entrypoint passes
 `intervalMs`, which is what selects it, but it is a public export and a consumer can. Set on the agent process. The codec is signalled per frame in the TFFE envelope (byte5 bit0).
-- `TAPFLOW_IOS_H264_BITRATE` (bits/s, default `8_000_000`) — H.264 `AverageBitRate` (soft target). Reduces scroll bandwidth to fit a WiFi LAN and avoid sustained relay backpressure; matches the Android 8 Mbps cap (scrcpy and the emulator gRPC encoder). Lower = fewer LAN drops, more motion blockiness. **Do not add `DataRateLimits` (hard cap)** — it corrupts frames (tearing) under high motion.
+- `TAPFLOW_IOS_H264_BITRATE` (bits/s) — serve-sim helper: a **cap** on the pixel-rate bitrate (0.1 bit/pixel/frame, clamped to 6–30 Mbps: ~18 Mbps for an iPhone at 60 fps), below the 6 Mbps floor too. Legacy helper: the `AverageBitRate` itself, default `8_000_000`. Either way a soft target. Reduces scroll bandwidth to fit a WiFi LAN and avoid sustained relay backpressure; matches the Android 8 Mbps cap (scrcpy and the emulator gRPC encoder). Lower = fewer LAN drops, more motion blockiness. **Do not add `DataRateLimits` (hard cap)** — it corrupts frames (tearing) under high motion.
 
-When the Swift binary interface changes, **always update both locations simultaneously**:
-1. `src/screencapture-helper.swift` — argument parsing changes
+When the Swift binary interface changes, **always update every location simultaneously**:
+1. `src/serve-sim-capture-helper.swift` and `src/screencapture-helper.swift` — argument parsing changes
 2. `src/ScreenCaptureStreamer.ts` — `args` array + frame parsing
 
 Requires a TypeScript dist rebuild after compilation:
 ```bash
 cd packages/ios-agent
+swiftc src/serve-sim-capture-helper.swift -O -o bin/serve-sim-capture-helper \
+  -framework CoreVideo -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework Metal
 swiftc src/screencapture-helper.swift -O -o bin/screencapture-helper \
   -framework CoreVideo -framework ImageIO -framework VideoToolbox -framework CoreMedia -framework Metal
 pnpm build
@@ -735,7 +746,35 @@ swiftc packages/ios-agent/src/rotation-helper.swift \
 
 ---
 
-### IOSurface capture — timer-driven strategy
+### IOSurface capture — event-driven (serve-sim)
+
+The default helper encodes a frame when SimulatorKit's frame callback says the simulator drew, as serve-sim does,
+instead of polling on a timer. What it takes from serve-sim, and what it keeps from tapflow, is in the file's header;
+the decisions are pure and tested by `serveSimCapturePolicy.test.ts`. The parts that are easy to undo:
+
+- **A callback can arrive before the seed moves** (~13% in serve-sim's measurement), so an unchanged seed is re-checked
+  at 1, 1, 2, 4, 8, 16 ms, and a newer callback supersedes the re-check.
+- **The source is cached** (`FramebufferSourceCache`): each `framebufferSurface` read is a synchronous XPC call, so a
+  frame callback reuses the cached surface and only surface changes, idle ticks, panel switches and a 1 s age resolve.
+- **One frame in flight** (`EmitGate`): while VideoToolbox holds a frame, the next is not queued but captured fresh
+  when the encoder frees, so a slow encode drops stale frames instead of adding latency. Frames are also kept at most
+  `maxFps` a second. Each frame is copied into a pooled buffer, so the asynchronous encode never reads a buffer the
+  next copy is writing.
+- **A 5 fps idle floor**: an unchanged screen is re-emitted every 200 ms (with 20 ms of slack: a strict 200 ms missed
+  every other tick, ~3 fps measured), so a joiner and the agent's stall detection see a live stream. The same tick asks
+  whether the simulator is still booted once a second (#1410).
+- **Constrained Baseline, not serve-sim's High**: the relay sends one stream to every watcher, and a plain-HTTP watcher
+  decodes with tinyh264, which reads Baseline only. Low-latency rate control, 5 s between natural IDRs (joiners and
+  drops ask for one), BT.709.
+- **Which surface**: a live selected panel, else the largest live surface whose size is a native display of the device
+  type (`capabilities.plist`, then `mainScreenSize`), else the largest live one. That skips Xcode 27's 7680x4320
+  presentation surface; the default stays tapflow's largest panel rather than serve-sim's smallest.
+- The tear-free copy below applies unchanged: the `gpu-copy` block is byte-identical in both helpers (a test checks).
+
+Measured on an iPhone 16 / iOS 18.6 simulator (Xcode 27.2): first frame 0.52 s against 0.78 s for the legacy helper;
+5 fps and ~70 KB/s on a static screen; capture-wait (callback to encode) 0.7–3.3 ms on average; no encoder drops.
+
+### IOSurface capture — timer-driven strategy (legacy helper)
 
 IOSurface callbacks alone do not deliver frames when the screen is static, so a `DispatchSourceTimer` on
 `captureQueue` emits at the stream's fps and reads `latestSurface` each tick (`screencapture-helper.swift`).
@@ -779,7 +818,7 @@ or no Metal) is memcpy'd, frame by frame; the helper logs each reason once.
 - This is distinct from the relay/agent **keyframe-aware backpressure** fix (orphan P-frames under
   drop): that is a transport-drop artifact; this is a source-pixel tear. Both can look like scroll
   tearing; they need separate fixes.
-- Reuse safety: downscale reads the snapshot synchronously (vImage) before the next tick; native hands it to VTEncode, and a hardware encode of one frame is expected to be far shorter than the 33 ms
+- Reuse safety (legacy helper; the serve-sim helper copies each frame into a pooled buffer instead, see its section): downscale reads the snapshot synchronously (vImage) before the next tick; native hands it to VTEncode, and a hardware encode of one frame is expected to be far shorter than the 33 ms
   frame interval, so the in-flight encode does not overlap the next copy (an expectation, not a measurement of the
   encode on its own). `TAPFLOW_STREAM_METRICS=1` logs the retry/exhausted counts
   (and the per-frame `capture-wait` poll gap) — formats and the full instrumentation surface are in

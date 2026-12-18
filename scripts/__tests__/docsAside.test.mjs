@@ -38,7 +38,7 @@ describe('docs containers', () => {
 
   it('opens only containers that something renders', () => {
     const files = pages(docs)
-    expect(files.length).toBeGreaterThanOrEqual(100)
+    expect(files.length).toBeGreaterThanOrEqual(50)
     const unknown = files.flatMap((f) =>
       [...readFileSync(f, 'utf8').matchAll(/^[ \t>]*:{3,}[ \t]*(\S+)/gm)]
         .filter((m) => !KNOWN.has(m[1]))

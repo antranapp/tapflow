@@ -11,20 +11,19 @@ VitePress 1.x 기반 정적 문서 사이트. 작업하면서 겪은 삽질과 �
 
 ## 파일 구조
 
-VitePress 표준 구조를 따른다. 사이드바·shiki 테마 주입은 `.vitepress/config.ts`, CSS 커스터마이징과 shiki 커스텀 테마는 `.vitepress/theme/`에 있다. 문서 본문은 영어가 `docs/`, 한국어가 `docs/ko/`. 페이지 이동 기록(리다이렉트의 원본)은 `.vitepress/moves.json`에, 영상은 `public/media/`에 둔다.
+VitePress 표준 구조를 따른다. 사이드바·shiki 테마 주입은 `.vitepress/config.ts`, CSS 커스터마이징과 shiki 커스텀 테마는 `.vitepress/theme/`에 있다. 문서 본문은 `docs/`에 영어로만 둔다. 페이지 이동 기록(리다이렉트의 원본)은 `.vitepress/moves.json`에, 영상은 `public/media/`에 둔다.
 
 
 ## 문서 작성 규칙
 
-### 한/영 동시 작성 필수
+### 영어 문서만 둔다
 
-모든 문서는 한국어(`docs/ko/`)와 영어(`docs/`) 두 버전을 함께 작성한다.
+문서는 영어(`docs/`)로만 쓴다. 한국어판(`docs/ko/`)은 2026-12-18에 이 포크에서 지웠고, `/ko` 아래 URL은
+`vercel.json`이 같은 경로의 영어 페이지로 보낸다. 아래 용어집의 KO 열과 KO 관련 규칙은 한국어판을 되살릴 때를
+위해 남겨 둔다.
 
-- 영어가 원본이다(2026-11-29부터). 내용을 바꿀 때는 영어를 먼저 고치고 한국어로 옮긴다. 한국어는 문장 단위로 옮기지 않고, 뜻을 지킨 채 한국어 어순과 호흡으로 다시 쓴다. 번역투는 `/ai-tells ko detect`로 확인한다.
-- 메인테이너는 이 번역을 Codex(기본 `gpt-6.1-terra`)에 맡기고 결과를 검토한다. 브리프 생성과 결과 반영은 `/write-docs` 스킬의 번역 도구가 한다(용어집은 이 파일에서 읽는다). Codex가 없으면 직접 옮기면 된다.
-- 새 페이지를 추가할 때는 `docs/ko/`와 `docs/` 양쪽에 파일을 만들고, `config.ts`의 `koSidebar`와 `enSidebar` 모두에 등록한다. `docs/public/llms.txt`에도 사이드바와 같은 섹션·같은 순서로 행을 추가한다(`scripts/__tests__/agentReadableDocs.test.mjs`가 영어 페이지 집합, 섹션 구성, KO 사이드바 대칭을 검사한다). 작성 절차 전체는 `/write-docs` 스킬(`.claude/skills/write-docs/`)에 있다.
+- 새 페이지를 추가할 때는 `docs/`에 파일을 만들고 `config.ts`의 `enSidebar`에 등록한다. `docs/public/llms.txt`에도 사이드바와 같은 섹션·같은 순서로 행을 추가한다(`scripts/__tests__/agentReadableDocs.test.mjs`가 영어 페이지 집합과 섹션 구성을 검사한다). 작성 절차 전체는 `/write-docs` 스킬(`.claude/skills/write-docs/`)에 있다.
 - 페이지 URL은 섹션 접두사를 따른다(`/get-started/`, `/testing/`, `/ai-agents/`, `/automation/`, `/operate/`, `/reference/`, `/troubleshooting/`). `/testing/`·`/ai-agents/`·`/automation/`은 세 쓰임(수동 QA, AI 에이전트 QA, 자동화 QA) 섹션이다. 페이지를 옮기면 옛 URL을 `.vitepress/moves.json`에 추가하고 `node scripts/docs-redirects.mjs --write`로 `vercel.json`을 다시 만든다. 한 번 렌더된 헤딩 id는 `.vitepress/frozen-ids.json`에 고정되어 있어 없앨 수 없다(`docsMoves` 테스트). 자세한 규칙은 `/write-docs`의 `references/pages.md`에 있다.
-- 내용·구조가 두 버전 간에 일치해야 한다. 한쪽에만 있는 섹션을 만들지 않는다.
 
 
 ### 문서는 릴리스 때 공개된다

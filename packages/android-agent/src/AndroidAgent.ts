@@ -627,7 +627,7 @@ export class AndroidAgent implements DeviceAgent, NetworkControlCapability {
     this.helperPolicy = options.helperPolicy ?? new HelperPolicy({
       platform: 'android',
       helpers: ANDROID_HELPERS,
-      ...(process.env.VITEST ? { path: path.join(tmpdir(), 'tapflow-no-helper-policy', 'helpers-android.json') } : {}),
+      ...(process.env.VITEST ? { path: path.join(tmpdir(), 'tapflow-no-helper-policy', 'helpers-android.json'), defaults: {} } : {}),
     })
   }
 

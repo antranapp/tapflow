@@ -31,9 +31,9 @@ The H.264 stream was measured on 2026-06-02 on an iOS simulator at native resolu
 | Still screen | ~1.8 KB | — | — |
 | Scrolling | ~90–110 KB | ~2.6 MB/s (~21 Mbps) | ~5× less |
 
-With the current defaults, a still iOS screen sends one small frame per second instead of 30.
+With the current defaults, iOS sends a frame when the simulator draws one, up to 60 a second, and 5 small frames a second while the screen does not change (about 70 KB/s, measured on an iPhone 16 simulator). The bitrate follows the screen size and frame rate, about 18 Mbit/s for an iPhone at 60 fps.
 
-The ~21 Mbps while scrolling is the reason the 8 Mbps target exists. In that measurement the relay dropped 1–11 frames a second while scrolling, and a later test traced the drops to bursts of about 20 Mbps filling the LAN. The target is an average the encoder aims for (`TAPFLOW_IOS_H264_BITRATE`, and `TAPFLOW_ANDROID_H264_BITRATE` for emulators), not a hard limit, so short bursts can still go above it.
+The ~21 Mbps while scrolling is the reason the 8 Mbps target exists. In that measurement the relay dropped 1–11 frames a second while scrolling, and a later test traced the drops to bursts of about 20 Mbps filling the LAN. The target is an average the encoder aims for (`TAPFLOW_IOS_H264_BITRATE`, and `TAPFLOW_ANDROID_H264_BITRATE` for emulators), not a hard limit, so short bursts can still go above it. On iOS the 8 Mbps target now applies only with `TAPFLOW_IOS_CAPTURE=legacy`. The default capture uses `TAPFLOW_IOS_H264_BITRATE` as a cap on its own bitrate, so set it lower for a slow LAN.
 
 ## Decode latency
 

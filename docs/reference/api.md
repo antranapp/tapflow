@@ -1651,8 +1651,8 @@ Return one platform agent's [optional host helpers](/reference/configuration#opt
       "id": "ios-network-hook",
       "label": "iOS network library (DYLD_INSERT_LIBRARIES)",
       "affects": "Network on/off for iOS simulators, ...",
-      "saved": false,
-      "running": true,
+      "saved": true,
+      "running": false,
       "runningSource": "default"
     }
   ]

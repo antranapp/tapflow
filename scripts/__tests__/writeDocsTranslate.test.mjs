@@ -29,30 +29,6 @@ const mem = ({ en = {}, enHead = en, koHead = {} }) => ({
   koHead: (p) => koHead[p] ?? '',
 })
 
-describe('restore, on the real pages', () => {
-  it('gives back every KO page unchanged when fed that page', async () => {
-    const pages = []
-    const walk = (d) => readdirSync(d).forEach((e) => {
-      const p = join(d, e)
-      if (statSync(p).isDirectory()) walk(p)
-      else if (e.endsWith('.md')) pages.push(relative(join(DOCS, 'ko'), p).replace(/\.md$/, ''))
-    })
-    walk(join(DOCS, 'ko'))
-    expect(pages.length).toBeGreaterThanOrEqual(50)
-    const src = {
-      enNow: (p) => { try { return readFileSync(join(DOCS, `${p}.md`), 'utf8') } catch { return '' } },
-      enHead: (p) => { try { return readFileSync(join(DOCS, `${p}.md`), 'utf8') } catch { return '' } },
-      koHead: (p) => { try { return readFileSync(join(DOCS, 'ko', `${p}.md`), 'utf8') } catch { return '' } },
-    }
-    const changed = []
-    for (const p of pages) {
-      const ko = src.koHead(p)
-      if ((await restore(ko, p, src)) !== ko) changed.push(p)
-    }
-    expect(changed).toEqual([])
-  }, 60000)
-})
-
 describe('restore, a new page', () => {
   const en = { 'zz/page': '# New\n\n## Configuration\n\n```md\n## Example\n```\n\n## Settings\n\nSee [below](#settings).\n\n## Kept {#kept}\n' }
 

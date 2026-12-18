@@ -303,25 +303,7 @@ function sectionProblems(sidebar, sections) {
   return problems
 }
 
-/** Where the Korean sidebar stops mirroring the English one (same tree, links under `/ko`). */
-function mirrorProblems(en, ko, path = '') {
-  const problems = []
-  if (en.length !== ko.length) problems.push(`${path || 'sidebar'}: ${en.length} entries in EN, ${ko.length} in KO`)
-  en.forEach((e, i) => {
-    const k = ko[i]
-    if (!k) return
-    const here = `${path}/${e.text}`
-    if (Boolean(e.items) !== Boolean(k.items)) problems.push(`${here}: a group on one side only`)
-    else if (e.items) problems.push(...mirrorProblems(e.items, k.items, here))
-    // A group's own link is compared too: a group that links on one side only is a page one locale lists.
-    if ((e.link || k.link) && (e.link ? `/ko${e.link}` : undefined) !== k.link) problems.push(`${here}: EN ${e.link}, KO ${k.link}`)
-    if (Boolean(e.collapsed) !== Boolean(k.collapsed)) problems.push(`${here}: collapsed differs`)
-  })
-  return problems
-}
-
 const enSidebar = () => config.locales.root.themeConfig.sidebar
-const koSidebar = () => config.locales.ko.themeConfig.sidebar
 
 describe('llms.txt indexes the whole site', () => {
   it('lists every English page, and lists nothing that is not one', () => {
@@ -366,31 +348,6 @@ describe('llms.txt indexes the whole site', () => {
       'sections [A, B] ≠ sidebar groups [A, B, C]',
       'A: llms.txt [/a/two, /a/one] ≠ sidebar [/a/one, /a/two]',
       'B: llms.txt [/b/three, /c/four] ≠ sidebar [/b/three]',
-    ])
-  })
-
-  it('the Korean sidebar mirrors the English one', () => {
-    expect(leaves(koSidebar())).toContain('/ko/operate/agents')
-    expect(mirrorProblems(enSidebar(), koSidebar())).toEqual([])
-  })
-
-  it('reports a group link that one locale lacks or points elsewhere', () => {
-    const en = [{ text: 'A', items: [{ text: 'g', link: '/g', items: [{ text: 'one', link: '/a' }] }] }]
-    const unlinked = [{ text: '가', items: [{ text: '그룹', items: [{ text: '하나', link: '/ko/a' }] }] }]
-    const elsewhere = [{ text: '가', items: [{ text: '그룹', link: '/ko/h', items: [{ text: '하나', link: '/ko/a' }] }] }]
-    const same = [{ text: '가', items: [{ text: '그룹', link: '/ko/g', items: [{ text: '하나', link: '/ko/a' }] }] }]
-    expect(mirrorProblems(en, unlinked)).toEqual(['/A/g: EN /g, KO undefined'])
-    expect(mirrorProblems(en, elsewhere)).toEqual(['/A/g: EN /g, KO /ko/h'])
-    expect(mirrorProblems(en, same)).toEqual([])
-  })
-
-  it('reports a Korean sidebar that drifted', () => {
-    const en = [{ text: 'A', items: [{ text: 'one', link: '/a' }, { text: 'g', collapsed: true, items: [{ text: 'two', link: '/b' }] }] }]
-    const ko = [{ text: '가', items: [{ text: '하나', link: '/ko/a-renamed' }, { text: '그룹', items: [{ text: '둘', link: '/ko/b' }, { text: '셋', link: '/ko/c' }] }] }]
-    expect(mirrorProblems(en, ko)).toEqual([
-      '/A/one: EN /a, KO /ko/a-renamed',
-      '/A/g: 1 entries in EN, 2 in KO',
-      '/A/g: collapsed differs',
     ])
   })
 

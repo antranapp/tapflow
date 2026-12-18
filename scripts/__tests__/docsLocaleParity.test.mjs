@@ -1,21 +1,5 @@
-// The English and Korean docs have the same shape, and neither goes below H3.
-//
-// `docs/AGENTS.md` says every page is written in both languages with the same structure (English
-// has been the source since 2026-11-29; Korean before that). Nothing checked it. On 2026-09-26 every pair's heading sequence matched, which
-// held by care rather than by anything that would notice it stop. Three things are compared per pair,
-// and each catches a different drift:
-//
-//  - **both files exist** — a page added in one locale only.
-//  - **the heading levels, in order** — a section added, dropped or promoted on one side. Compared as
-//    the sequence (`2 3 3 2 …`), not as per-level totals, because moving an H3 from one section to
-//    another keeps every total and changes the page.
-//  - **the explicit `{#id}` set** — the ids links and shipped code are allowed to depend on. A Korean
-//    auto-slug is the heading's text, so `{#id}` is the only anchor stable across a translation edit;
-//    one present in a single locale means a link that works in one language and not the other.
-//    **Only ASCII ids are compared.** A Hangul `{#id}` is a Korean page keeping the auto-slug an old
-//    heading had (`{#데이터-디렉토리}` after the text became 디렉터리), so an existing Korean link keeps
-//    working. It has no English counterpart by construction, and requiring one would force the rename
-//    that id exists to avoid.
+// User docs do not go below H3. (This file also held the EN/KO parity check until the Korean docs were
+// removed on 2026-12-18.)
 //
 // **No H4.** VitePress's outline stops at H3 by default, so an H4 is a heading no reader can navigate
 // to from the page's own table of contents, and one is usually a sign the page wants splitting.
@@ -85,38 +69,6 @@ function headings(source) {
   return out
 }
 
-/** `guide/x.md` ↔ `ko/guide/x.md`. */
-const twin = (p) => (p.startsWith('ko/') ? p.slice(3) : `ko/${p}`)
-
-/** Every pairing, sequence and id problem across `pages` (path → source), as readable lines. */
-function parityProblems(pages) {
-  const problems = []
-  for (const p of pages.keys()) {
-    if (!pages.has(twin(p))) problems.push(`${p}: no ${twin(p)}`)
-  }
-  for (const [en, enSrc] of pages) {
-    if (en.startsWith('ko/') || !pages.has(twin(en))) continue
-    const a = headings(enSrc)
-    const b = headings(pages.get(twin(en)))
-    const seqA = a.map((h) => h.level).join(' ')
-    const seqB = b.map((h) => h.level).join(' ')
-    if (seqA !== seqB) {
-      const at = a.findIndex((h, k) => b[k]?.level !== h.level)
-      problems.push(`${en}: heading levels differ from ${twin(en)} at heading ${at === -1 ? a.length + 1 : at + 1} (en: ${seqA} | ko: ${seqB})`)
-    }
-    const ascii = (id) => id && /^[\x21-\x7e]+$/.test(id)
-    const idsA = a.map((h) => h.id).filter(ascii).sort()
-    const idsB = b.map((h) => h.id).filter(ascii).sort()
-    const onlyA = idsA.filter((x) => !idsB.includes(x))
-    const onlyB = idsB.filter((x) => !idsA.includes(x))
-    if (onlyA.length || onlyB.length) {
-      problems.push(`${en}: explicit ids differ — en only: [${onlyA.join(', ')}], ko only: [${onlyB.join(', ')}]`)
-    }
-  }
-  return problems
-}
-
-/** Pages whose H4-or-deeper count is not exactly what `allowed` grants (0 when unlisted). */
 function deepHeadingProblems(pages, allowed = H4_ALLOWED) {
   const problems = []
   for (const [p, src] of pages) {
@@ -133,36 +85,6 @@ function deepHeadingProblems(pages, allowed = H4_ALLOWED) {
 }
 
 const site = () => new Map(docPages().map((p) => [p, readFileSync(join(DOCS, p), 'utf8')]))
-
-describe('EN and KO docs have the same structure', () => {
-  it('pairs every page, with the same heading sequence and explicit ids', () => {
-    const pages = site()
-    expect(parityProblems(pages)).toEqual([])
-    // A floor, not a pin: 28 pairs on 2026-09-26 (27 prose pages and the landing). The pairing
-    // above is what holds EN == KO; this only keeps a walk that found nothing from passing as "no
-    // problems". After the verdict, so a missing twin is reported by name first.
-    expect(pages.size).toBeGreaterThanOrEqual(56)
-    expect([...pages.values()].reduce((n, s) => n + headings(s).length, 0)).toBeGreaterThan(500)
-  })
-
-  it('reports a missing twin, a moved heading, and an id on one side only', () => {
-    const fence = '```md\n#### an example, not a heading\n```\n'
-    const pages = new Map([
-      ['guide/a.md', `---\n# a YAML comment, not a heading\ntitle: A\n---\n# A\n\n## One {#one}\n\n### Sub\n\n## Two {#two}\n\n${fence}`],
-      ['ko/guide/a.md', `# 가\n\n## 하나 {#one}\n\n## 둘 {#two-ko}\n\n### 하위\n\n${fence}`],
-      ['guide/b.md', '# B\n'],
-      ['ko/guide/c.md', '# 다\n'],
-      ['guide/same.md', `# S\n\n## X {#x}\n\n## Old title\n\n${fence}`],
-      ['ko/guide/same.md', '# 에스\n\n## 엑스 {#x}\n\n## 옛 제목 {#옛-제목}\n'],
-    ])
-    expect(parityProblems(pages)).toEqual([
-      'guide/b.md: no ko/guide/b.md',
-      'ko/guide/c.md: no guide/c.md',
-      'guide/a.md: heading levels differ from ko/guide/a.md at heading 3 (en: 1 2 3 2 | ko: 1 2 2 3)',
-      'guide/a.md: explicit ids differ — en only: [two], ko only: [two-ko]',
-    ])
-  })
-})
 
 describe('user docs stop at H3', () => {
   it('has no H4 outside the allowance, and the allowance is exact', () => {

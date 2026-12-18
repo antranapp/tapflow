@@ -44,8 +44,7 @@ function nfcSlugify(str: string): string {
 // because a team can start from any of them. One sidebar for
 // every page rather than one per section, so each reader can see the other's pages.
 //
-// `koSidebar` must mirror this one — same groups, same order, every link prefixed with `/ko` —
-// and `docs/public/llms.txt` lists the same links under the same top-level group names.
+// `docs/public/llms.txt` lists the same links under the same top-level group names.
 // `scripts/__tests__/agentReadableDocs.test.mjs` checks both.
 const enSidebar = [
   {
@@ -172,130 +171,6 @@ const enSidebar = [
   },
 ]
 
-const koSidebar = [
-  {
-    text: '시작하기',
-    items: [
-      { text: '소개', link: '/ko/get-started/introduction' },
-      { text: '빠른 시작', link: '/ko/get-started/quick-start' },
-      { text: '팀원 시작 가이드', link: '/ko/get-started/teammates' },
-    ],
-  },
-  {
-    text: '수동 QA',
-    items: [
-      { text: '개요', link: '/ko/testing' },
-      { text: 'App Center', link: '/ko/testing/app-center' },
-      {
-        text: 'QA 세션',
-        link: '/ko/testing/qa-session',
-        collapsed: true,
-        items: [
-          { text: '기기 조작', link: '/ko/testing/device-controls' },
-          { text: '딥 링크', link: '/ko/testing/deep-links' },
-          { text: '네트워크 제어', link: '/ko/testing/network-control' },
-          { text: '오디오', link: '/ko/testing/audio' },
-          { text: '스크린샷과 녹화', link: '/ko/testing/screenshots-and-recordings' },
-          { text: '댓글', link: '/ko/testing/comments' },
-          { text: 'Flow Capture', link: '/ko/testing/flow-capture' },
-        ],
-      },
-    ],
-  },
-  {
-    text: 'AI 에이전트 QA',
-    items: [
-      { text: '개요', link: '/ko/ai-agents' },
-      { text: 'MCP 서버', link: '/ko/ai-agents/mcp-server' },
-      { text: 'AI 에이전트 Flow Capture', link: '/ko/ai-agents/agent-flow-capture' },
-      { text: 'CI에서 탐색적 실행', link: '/ko/ai-agents/exploratory-runs' },
-    ],
-  },
-  {
-    text: '자동화 QA',
-    items: [
-      { text: '개요', link: '/ko/automation' },
-      { text: '플로우 레퍼런스', link: '/ko/automation/flows' },
-      { text: '플로우 실행 기록 (Flow Runs)', link: '/ko/automation/runs' },
-      { text: 'CI에서 플로우 실행', link: '/ko/automation/ci' },
-    ],
-  },
-  {
-    text: '운영',
-    items: [
-      {
-        text: 'Mac 준비',
-        collapsed: true,
-        items: [
-          { text: '시스템 요구사항', link: '/ko/operate/requirements' },
-          { text: '환경 준비', link: '/ko/operate/environment-setup' },
-          { text: 'tapflow 설정', link: '/ko/operate/configure' },
-          { text: '에이전트 설정', link: '/ko/operate/agents' },
-          { text: 'iOS 네트워크 확장', link: '/ko/operate/network-extension' },
-        ],
-      },
-      {
-        text: '릴레이 배포',
-        collapsed: true,
-        items: [
-          { text: '배포 방식 선택', link: '/ko/operate/deployment' },
-          { text: 'Docker로 배포', link: '/ko/operate/docker' },
-          { text: '외부 접속', link: '/ko/operate/external-access' },
-          { text: 'HTTPS', link: '/ko/operate/https' },
-          { text: '스트림 품질', link: '/ko/operate/streaming-quality' },
-          { text: '백업과 상시 운영', link: '/ko/operate/relay-operations' },
-        ],
-      },
-      {
-        text: '팀 운영',
-        collapsed: true,
-        items: [
-          { text: '팀·역할·토큰', link: '/ko/operate/team-and-roles' },
-          { text: 'Mac 리소스 확장', link: '/ko/operate/scaling' },
-        ],
-      },
-      {
-        text: '빌드 전달',
-        collapsed: true,
-        items: [
-          { text: 'CI에서 빌드 올리기', link: '/ko/operate/ci-distribution' },
-          { text: '리뷰 웹훅', link: '/ko/operate/webhooks' },
-        ],
-      },
-    ],
-  },
-  {
-    text: '레퍼런스',
-    items: [
-      { text: 'CLI 레퍼런스', link: '/ko/reference/cli' },
-      { text: '설정 파일', link: '/ko/reference/configuration' },
-      { text: 'REST API', link: '/ko/reference/api' },
-      { text: '키보드 단축키', link: '/ko/reference/keyboard-shortcuts' },
-      { text: '보안 및 개인정보', link: '/ko/reference/security' },
-      { text: '성능과 지연', link: '/ko/reference/performance' },
-      { text: '지속가능성', link: '/ko/reference/sustainability' },
-    ],
-  },
-  {
-    text: '문제 해결',
-    items: [
-      { text: '개요', link: '/ko/troubleshooting' },
-      { text: '설치와 에이전트', link: '/ko/troubleshooting/install-and-agents' },
-      { text: 'iOS 시뮬레이터', link: '/ko/troubleshooting/ios-simulator' },
-      { text: 'Android 에뮬레이터', link: '/ko/troubleshooting/android-emulator' },
-      { text: '빌드와 업로드', link: '/ko/troubleshooting/builds' },
-      { text: '스트림과 세션', link: '/ko/troubleshooting/streaming' },
-      { text: '로그인과 계정', link: '/ko/troubleshooting/accounts' },
-    ],
-  },
-  {
-    text: '기여',
-    items: [
-      { text: '기여 가이드', link: '/ko/contributing' },
-    ],
-  },
-]
-
 // The top nav holds one link into the docs, not one per section: the sidebar already lists every
 // section, and the home page (no sidebar) needs only a way in. The link is active on any page under a
 // prefix the sidebar uses, read from the sidebar so a new section cannot be left out. `(/|$)` because a
@@ -358,17 +233,7 @@ export default withMermaid(defineConfig({
         sidebar: withStatusBadges(enSidebar, readPage, 'en'),
       },
     },
-    ko: {
-      label: '한국어',
-      lang: 'ko-KR',
-      themeConfig: {
-        nav: [
-          { text: '문서', link: '/ko/get-started/introduction', activeMatch: docsActiveMatch(koSidebar, '/ko') },
-          { text: '변경 기록', link: 'https://github.com/jo-duchan/tapflow/blob/main/CHANGELOG.md' },
-        ],
-        sidebar: withStatusBadges(koSidebar, readPage, 'ko'),
-      },
-    },
+
   },
 
   head: [

@@ -332,21 +332,22 @@ async function setUpNetFilter(): Promise<SetupStepResult> {
   }
 }
 
-// iOS audio output (on by default) captures the simulator via a Core Audio process tap, which needs a
+// iOS audio output (off until an Admin turns the audio tap on) captures the simulator via a Core Audio process tap, which needs a
 // one-time audio-recording TCC grant. `tapflow agent start` also primes it, but offering it here lets
 // the operator grant it during setup. macOS 14.2+. Never fail setup over this opt-in extra.
 async function checkAndFixAudioPermission(): Promise<SetupStepResult> {
   if (!isAudioSupported()) {
     return { label: 'Audio output', ok: true, warn: true, detail: 'Requires macOS 14.2+ — iOS audio output unavailable on this host.' }
   }
-  // The iOS audio tap turned off on this Mac (saved by an admin, or forced by the environment): no helper, no prompt.
+  // The iOS audio tap is off on this Mac (the default, saved off by an Admin, or forced by the environment): no helper,
+  // no prompt. Not a warning: off is the default, so a fresh install would otherwise warn about nothing.
   if (!shouldPrimeAudio(['ios'], { supported: () => true })) {
-    return { label: 'Audio output', ok: true, warn: true, detail: 'The iOS audio tap helper is turned off for this account, so no audio permission is asked for.' }
+    return { label: 'Audio output', ok: true, detail: 'The iOS audio tap helper is off on this Mac, so no audio permission is asked for. An Admin turns it on under Mac Resources → Optional helpers.' }
   }
   if (!isInteractive()) {
     return { label: 'Audio permission', ok: true, warn: true, detail: '`tapflow agent start` will prompt for the audio-capture permission.' }
   }
-  const proceed = await confirm({ message: 'Grant audio-capture permission now? (audio is on by default; one-time macOS prompt)' })
+  const proceed = await confirm({ message: 'Grant audio-capture permission now? (the audio tap is turned on; one-time macOS prompt)' })
   if (isCancel(proceed) || !proceed) {
     return { label: 'Audio permission', ok: true, warn: true, detail: 'Skipped — `tapflow agent start` will prompt instead.' }
   }

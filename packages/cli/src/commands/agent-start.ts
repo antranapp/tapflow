@@ -57,7 +57,7 @@ export async function cmdAgentStart(opts: AgentStartOptions): Promise<void> {
     process.exit(1)
   }
 
-  // Prime the audio-capture permission (audio is on by default) — shared by iOS capture and Android
+  // Prime the audio-capture permission (only when an Admin turned the audio tap on) — shared by iOS capture and Android
   // host-mute (#341), both via the same signed helper / TCC grant. Non-blocking: if the grant already
   // exists the helper exits silently; otherwise the operator gets the one-time modal. Re-run
   // `tapflow agent start` to retry if audio is silent. See contributing/simulator-audio.md.

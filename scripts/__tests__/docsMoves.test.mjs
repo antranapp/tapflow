@@ -171,12 +171,12 @@ function moveTableProblems(moves, pageUrls, publicFiles) {
   }
   const pageish = { ...moves.pages, ...moves.aliases }
   for (const [from, to] of Object.entries(pageish)) {
-    for (const locale of ['', '/ko']) {
+    for (const locale of ['']) {
       if (!pageUrls.has(`${locale}${to}`)) problems.push(`${locale}${from} → ${locale}${to}: no such page`)
     }
   }
   for (const from of Object.keys(moves.pages ?? {})) {
-    for (const locale of ['', '/ko']) {
+    for (const locale of ['']) {
       if (pageUrls.has(`${locale}${from}`)) problems.push(`${locale}${from} is still a page — the redirect would hide it`)
     }
   }
@@ -240,9 +240,10 @@ describe('docs/vercel.json is generated from moves.json', () => {
     expect(vercel.redirects.length).toBeGreaterThanOrEqual(94)
     expect(vercel.redirects).toEqual(expect.arrayContaining([
       { source: '/guide/agent', destination: '/operate/agents', permanent: true },
-      { source: '/ko/guide/agent', destination: '/ko/operate/agents', permanent: true },
+      { source: '/ko/guide/agent', destination: '/operate/agents', permanent: true },
       { source: '/guide/agent.md', destination: '/operate/agents.md', permanent: true },
-      { source: '/ko/guide/agent.md', destination: '/ko/operate/agents.md', permanent: true },
+      { source: '/ko/guide/agent.md', destination: '/operate/agents.md', permanent: true },
+      { source: '/ko/:path*', destination: '/:path*', permanent: true },
       { source: '/guide', destination: '/get-started/introduction', permanent: true },
       { source: '/tapflow-demo.mp4', destination: '/media/tapflow-demo.mp4', permanent: true },
     ]))
@@ -257,7 +258,7 @@ describe('docs/vercel.json is generated from moves.json', () => {
 describe('the move table is sound', () => {
   it('no chains, every destination exists, no source is still a page', () => {
     const pageUrls = new Set(docPages().map(urlOf))
-    expect(pageUrls.size).toBeGreaterThanOrEqual(56)
+    expect(pageUrls.size).toBeGreaterThanOrEqual(26)
     expect(moveTableProblems(loadMoves(), pageUrls, publicFiles())).toEqual([])
   })
 
@@ -270,15 +271,12 @@ describe('the move table is sound', () => {
     }
     expect(moveTableProblems(moves, pages, files)).toEqual([
       'chain: /old/b → /old/a → another move',
-      'chain: /ko/old/b → /ko/old/a → another move',
+      'chain: /ko/old/b → /old/a → another move',
       'chain: /old/b.md → /old/a.md → another move',
-      'chain: /ko/old/b.md → /ko/old/a.md → another move',
+      'chain: /ko/old/b.md → /old/a.md → another move',
       '/old/b → /old/a: no such page',
-      '/ko/old/b → /ko/old/a: no such page',
       '/old/d → /nowhere: no such page',
-      '/ko/old/d → /ko/nowhere: no such page',
       '/old/c is still a page — the redirect would hide it',
-      '/ko/old/c is still a page — the redirect would hide it',
       '/v2.mp4 → /media/v2.mp4: no such file under docs/public',
       '/v2.mp4 is still a file under docs/public — the redirect would hide it',
     ])
@@ -290,16 +288,15 @@ describe('every id the site rendered before the restructure still lands', () => 
     const frozen = JSON.parse(readFileSync(join(DOCS, '.vitepress', 'frozen-ids.json'), 'utf8'))
     expect(frozen.frozenAt).toBe('74bc7dc8616900d6d156b2a1ab49cb07a0ed5be9')
     const entries = Object.entries(frozen.pages)
-    // 54 pages with ids (the two landings have none), 655 ids — measured when the set was taken.
+    // 54 pages with ids (the two landings have none), 655 ids — measured when the set was taken. The 27
+    // Korean pages (328 ids) were dropped with the Korean docs on 2026-12-18: /ko now redirects to English.
     // The named pairs are the shipped and README URLs a restructure is most likely to break.
-    expect(entries.length).toBe(54)
-    expect(entries.reduce((n, [, ids]) => n + ids.length, 0)).toBe(655)
+    expect(entries.length).toBe(27)
+    expect(entries.reduce((n, [, ids]) => n + ids.length, 0)).toBe(327)
     expect(frozen.pages['/reference/configuration']).toContain('https-secure-context')
-    expect(frozen.pages['/ko/reference/configuration']).toContain('https-보안-컨텍스트')
     expect(frozen.pages['/guide/troubleshooting']).toContain('ios-simulator-service-version-mismatch')
     expect(frozen.pages['/guide/self-hosting']).toContain('docker-compose-lan-server')
     expect(frozen.pages['/guide/agent']).toContain('remote-relay-authentication')
-    expect(frozen.pages['/ko/guide/getting-started']).toContain('_1-tapflow-설치')
     expect(missingFrozen(frozen.pages, renderSite(), loadMoves())).toEqual([])
   })
 
@@ -334,13 +331,11 @@ describe('Moved-sections entries resolve and are not dead', () => {
     // The fourth split's other old ids (`_1-create-the-admin-account`, …) stay on Quick Start as plain
     // `<a id>`s beside the steps that absorbed them, and the frozen case holds those.
     const entries = [...rendered].flatMap(([url, { moved }]) => moved.map((m) => `${url}#${m.id} → ${m.to}`))
-    expect(entries.length).toBeGreaterThanOrEqual(130)
+    expect(entries.length).toBeGreaterThanOrEqual(65)
     expect(entries).toEqual(expect.arrayContaining([
       '/troubleshooting#ios-simulator-service-version-mismatch → /troubleshooting/ios-simulator#ios-simulator-service-version-mismatch',
       '/operate/deployment#docker-compose-lan-server → /operate/docker#docker-compose-lan-server',
-      '/ko/operate/deployment#docker-compose-lan-서버 → /ko/operate/docker#docker-compose-lan-서버',
       '/get-started/quick-start#_3-invite-your-team → /operate/team-and-roles#_3-invite-your-team',
-      '/ko/get-started/quick-start#_6-팀원에게-공유하기 → /ko/get-started/teammates#_6-팀원에게-공유하기',
     ]))
     expect(movedSectionProblems(rendered, loadMoves())).toEqual([])
   })

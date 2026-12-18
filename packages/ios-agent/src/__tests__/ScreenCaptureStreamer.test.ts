@@ -46,7 +46,7 @@ describe('ScreenCaptureStreamer', () => {
     const { ScreenCaptureStreamer } = await import('../ScreenCaptureStreamer')
     const s = new ScreenCaptureStreamer('udid-1', 30, 'jpeg', 0, { width: 1398, height: 2034 })
     s.start()
-    expect(vi.mocked(spawn).mock.calls.at(-1)?.[1]).toEqual(['30', 'udid-1', 'jpeg', '--panel', '1398x2034'])
+    expect(vi.mocked(spawn).mock.calls.at(-1)?.[1]).toEqual(['60', 'udid-1', 'jpeg', '--panel', '1398x2034'])
     s.selectPanel({ width: 1398, height: 2034 })
     expect(proc.stdin.write).not.toHaveBeenCalled()
     s.selectPanel({ width: 2007, height: 2853 })
@@ -59,7 +59,51 @@ describe('ScreenCaptureStreamer', () => {
     const { spawn } = await import('child_process')
     const { ScreenCaptureStreamer } = await import('../ScreenCaptureStreamer')
     new ScreenCaptureStreamer('udid-1', 30, 'h264').start()
-    expect(vi.mocked(spawn).mock.calls.at(-1)?.[1]).toEqual(['30', 'udid-1', 'h264'])
+    expect(vi.mocked(spawn).mock.calls.at(-1)?.[1]).toEqual(['60', 'udid-1', 'h264'])
+  })
+
+  // The serve-sim helper is the default and takes a frame-rate cap; `legacy` brings back the timer helper at the
+  // streamer's fps. Mutations: default to legacy; pass the streamer's fps to serve-sim (a 30 fps cap); spawn the
+  // legacy binary for serve-sim; ignore TAPFLOW_IOS_MAX_FPS.
+  describe('capture helper selection', () => {
+    afterEach(() => vi.unstubAllEnvs())
+
+    it('runs the serve-sim helper by default, capped at 60 fps', async () => {
+      vi.stubEnv('TAPFLOW_IOS_CAPTURE', '')
+      vi.stubEnv('TAPFLOW_IOS_MAX_FPS', '')
+      await setupProc()
+      const { spawn } = await import('child_process')
+      const { ScreenCaptureStreamer } = await import('../ScreenCaptureStreamer')
+      new ScreenCaptureStreamer('udid-1', 30, 'h264').start()
+      const [bin, args] = vi.mocked(spawn).mock.calls.at(-1)!
+      expect(bin).toMatch(/[/\\]bin[/\\]serve-sim-capture-helper$/)
+      expect(args).toEqual(['60', 'udid-1', 'h264'])
+    })
+
+    it('honours TAPFLOW_IOS_MAX_FPS, and falls back to 60 on a value that is not a positive number', async () => {
+      const { serveSimMaxFps } = await import('../ScreenCaptureStreamer')
+      expect(serveSimMaxFps({ TAPFLOW_IOS_MAX_FPS: '30' })).toBe(30)
+      expect(serveSimMaxFps({ TAPFLOW_IOS_MAX_FPS: '0' })).toBe(60)
+      expect(serveSimMaxFps({ TAPFLOW_IOS_MAX_FPS: 'fast' })).toBe(60)
+      expect(serveSimMaxFps({})).toBe(60)
+    })
+
+    it('runs the legacy timer helper at the streamer\'s fps when TAPFLOW_IOS_CAPTURE=legacy', async () => {
+      vi.stubEnv('TAPFLOW_IOS_CAPTURE', 'legacy')
+      await setupProc()
+      const { spawn } = await import('child_process')
+      const { ScreenCaptureStreamer } = await import('../ScreenCaptureStreamer')
+      new ScreenCaptureStreamer('udid-1', 30, 'h264').start()
+      const [bin, args] = vi.mocked(spawn).mock.calls.at(-1)!
+      expect(bin).toMatch(/[/\\]bin[/\\]screencapture-helper$/)
+      expect(args).toEqual(['30', 'udid-1', 'h264'])
+    })
+
+    it('treats any other value as the default, so a typo does not silently pick the old helper', async () => {
+      const { captureHelperKind } = await import('../ScreenCaptureStreamer')
+      expect(captureHelperKind({ TAPFLOW_IOS_CAPTURE: 'Legacy ' })).toBe('serve-sim')
+      expect(captureHelperKind({ TAPFLOW_IOS_CAPTURE: 'legacy' })).toBe('legacy')
+    })
   })
 
   it('reads frames straight out of a chunk that starts with one, and still joins a frame split across chunks', async () => {

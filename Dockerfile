@@ -3,7 +3,8 @@ FROM node:24-alpine AS builder
 
 WORKDIR /app
 
-# `git` is required by lefthook/prepare postinstall scripts that run during pnpm install.
+# `git` was installed for lefthook's `prepare` script, removed with lefthook on 2026-12-18. It stays until
+# a build without it confirms no other install script needs it.
 #
 # **`python3 make g++` are for a fallback that could not run** (#773). `better-sqlite3` is a
 # production dependency of the relay and its own install script is

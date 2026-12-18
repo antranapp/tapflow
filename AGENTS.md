@@ -95,8 +95,9 @@ docs-only. Stopping a second time passes, so the block is a prompt rather than a
 has blocked for once is not counted again: later turns are judged only on changes, and ai-tells runs, after that
 block. Committing or rebasing those pages afterwards is a new change and asks once more.
 
-**A skipped accessibility check is followed up before the session ends.** The `a11y-lens`
-pre-commit job never blocks on its own infrastructure, so a timeout passes with the same ✔️ as a
+**A skipped accessibility check is followed up before the session ends.** The repo has no git hooks
+(lefthook was removed), so `a11y-lens` runs only when called: `pnpm exec a11y-lens check --staged` before
+committing UI files. It never blocks on its own infrastructure, so a timeout passes with the same ✔️ as a
 clean run (#827). a11y-lens records the files it could not review, and
 `.claude/hooks/a11y-lens-pending-gate.sh` blocks finishing while any written since the session's
 first transcript line remain, until `pnpm exec a11y-lens check --pending` has run in the session after
