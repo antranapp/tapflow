@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Stop: if an a11y-lens pre-commit check was skipped and its files are still unreviewed, block
+# Stop: if an a11y-lens check (run by hand; the repo has no git hooks) was skipped and its files are still unreviewed, block
 # finishing once and ask for `a11y-lens check --pending`.
 #
 # **Why a gate at all.** The pre-commit job never blocks on its own infrastructure â a timeout, an
-# agent error, unparseable output, a file dropped for the prompt budget â so it exits 0 and lefthook
+# agent error, unparseable output, a file dropped for the prompt budget â so it exits 0 and
 # prints the same âï¸ as a clean run (#827). a11y-lens records those files under the git common dir,
 # and this is where somebody finally hears about it: an agent session usually ends right after its
 # last commit, before any later commit could print the CLI's own warning.

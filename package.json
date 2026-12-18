@@ -15,7 +15,6 @@
     "test:coverage": "pnpm --filter @tapflowio/relay exec vitest run --coverage",
     "lint": "eslint scripts && pnpm -r --if-present lint",
     "typecheck": "tsc -b && pnpm -r --if-present typecheck",
-    "prepare": "lefthook install || true",
     "dev": "node scripts/dev-preflight.mjs relay dashboard && concurrently -k -n relay,dashboard,ios,android -c cyan,magenta,green,yellow \"pnpm dev:relay\" \"pnpm --filter @tapflowio/dashboard dev\" \"pnpm dev:ios\" \"pnpm dev:android\"",
     "dev:lean": "node scripts/dev-lean.mjs",
     "dev:pool": "node scripts/dev-preflight.mjs relay && concurrently -k -n relay,ios,mocks -c cyan,green,yellow \"pnpm dev:relay\" \"pnpm dev:ios\" \"pnpm --filter @tapflowio/playground mock-agents\"",
@@ -49,7 +48,6 @@
     "concurrently": "^9.2.5",
     "eslint": "^10.16.0",
     "globals": "^17.14.0",
-    "lefthook": "^2.2.4",
     "typescript": "^5.0.0",
     "typescript-eslint": "^8.74.0",
     "vitest": "^4.1.12"

@@ -679,8 +679,8 @@ Self-check against these categories before finishing any UI task — it is cheap
 > 아래는 이 레포의 결정이고 **마커 밖에 둔다** — `a11y-lens init`은 `begin`/`end` 사이를
 > 템플릿으로 통째 치환하므로, 안에 쓰면 다음 init에 지워진다.
 
-This package is the only one with DOM code, so the rules above apply here. The root lefthook
-`a11y-lens` job checks staged UI files at commit time.
+This package is the only one with DOM code, so the rules above apply here. Nothing runs `a11y-lens`
+at commit time (the repo has no git hooks): run `pnpm exec a11y-lens check --staged` before committing UI files.
 
 ### The level is `core`: what everyone needs, not screen-reader choreography
 
