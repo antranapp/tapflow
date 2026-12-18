@@ -210,17 +210,6 @@ describe('the real docs', () => {
     expect(pages.filter((p) => readPageStatus(read(p), p)?.status === 'experimental').length).toBeGreaterThan(0)
   })
 
-  it('gives a Korean page the same status as its English page', () => {
-    const mismatched = pages
-      .filter((p) => p.startsWith('ko/'))
-      .filter((ko) => {
-        const en = ko.slice('ko/'.length)
-        if (!pages.includes(en)) return false
-        return JSON.stringify(readPageStatus(read(ko), ko)) !== JSON.stringify(readPageStatus(read(en), en))
-      })
-    expect(mismatched).toEqual([])
-  })
-
   it('ends each llms.txt row with the status its page declares, and only then', () => {
     const rows = llmsRows()
     expect(rows.length).toBeGreaterThan(40)
@@ -261,11 +250,9 @@ describe('the real docs', () => {
       return null
     }
     const en = config.locales.root.themeConfig.sidebar
-    const ko = config.locales.ko.themeConfig.sidebar
     const experimental = pages.find((p) => !p.startsWith('ko/') && readPageStatus(read(p))?.status === 'experimental')
     const link = `/${experimental.replace(/\.md$/, '')}`
     expect(hasBadge(find(en, link)?.text ?? '', 'experimental', 'Experimental')).toBe(true)
-    expect(hasBadge(find(ko, `/ko${link}`)?.text ?? '', 'experimental', '실험적')).toBe(true)
     expect(find(en, '/testing/app-center')?.text).toBe('App Center')
   })
 })

@@ -204,16 +204,15 @@ function renderSite() {
 }
 
 describe('docs fragment links land on an id', () => {
-  it('every internal link with a #fragment, EN and KO', () => {
+  it('every internal link with a #fragment', () => {
     const rendered = renderSite()
-    // A floor, not a pin: 56 pages on 2026-09-26 (28 English, 28 Korean, contributor files
-    // excluded). Pages are added in most docs PRs, and `docsLocaleParity` already pairs them.
-    expect(rendered.size).toBeGreaterThanOrEqual(56)
+    // A floor, not a pin: 52 pages on 2026-12-18, after the Korean docs were removed (contributor
+    // files excluded). Pages are added in most docs PRs.
+    expect(rendered.size).toBeGreaterThanOrEqual(26)
     const { broken, checked } = brokenAnchors(rendered)
     // Anchored by name — a Hangul auto-slug, an explicit id, a same-page link — so a walk that
     // silently stopped decoding, rewriting or resolving one kind cannot pass on the others. The
     // count is the backstop under them (104 on 2026-09-26).
-    expect(checked).toContain('ko/reference/cli.md → /ko/operate/agents#원격-릴레이-인증')
     expect(checked).toContain('get-started/quick-start.md → /reference/configuration#create-the-first-admin-account-in-a-docker-container-tapflow-admin-email')
     expect(checked).toContain('reference/cli.md → #tapflow-migrate-net-filter')
     expect(checked.length).toBeGreaterThanOrEqual(100)

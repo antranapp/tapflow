@@ -26,39 +26,44 @@ export const VERCEL_PATH = join(ROOT, 'docs', 'vercel.json')
 /**
  * The Vercel rules for a `moves.json` object, in a stable order.
  *
- * - `pages`: each old page URL answers for four sources — the English page, its Korean twin under
+ * - `pages`: each old page URL answers for four sources — the English page, its old Korean twin under
  *   `/ko`, and the `.md` copy of each (`docs/.vitepress/agent-artifacts.mjs` ships one beside
- *   every page).
- * - `aliases`: URLs that were never pages, so there is no `.md` copy; mirrored under `/ko`.
+ *   every page). The Korean site was removed, so a `/ko` source goes straight to the English page,
+ *   in one hop rather than through the catch-all below.
+ * - `aliases`: URLs that were never pages, so there is no `.md` copy; `/ko` sources likewise.
  * - `files`: static files under `docs/public`, one rule each, not mirrored.
+ * - Last, `/ko` and everything under it to the English page at the same path. A pattern is safe
+ *   here, unlike the explicit rules above, because nothing under `/ko` is a page any more.
  */
 export function redirectsFrom(moves) {
   const rule = (source, destination) => ({ source, destination, permanent: true })
   const out = []
   for (const [from, to] of Object.entries(moves.pages ?? {})) {
-    out.push(rule(from, to), rule(`/ko${from}`, `/ko${to}`), rule(`${from}.md`, `${to}.md`), rule(`/ko${from}.md`, `/ko${to}.md`))
+    out.push(rule(from, to), rule(`/ko${from}`, to), rule(`${from}.md`, `${to}.md`), rule(`/ko${from}.md`, `${to}.md`))
   }
   for (const [from, to] of Object.entries(moves.aliases ?? {})) {
-    out.push(rule(from, to), rule(`/ko${from}`, `/ko${to}`))
+    out.push(rule(from, to), rule(`/ko${from}`, to))
   }
   for (const [from, to] of Object.entries(moves.files ?? {})) {
     out.push(rule(from, to))
   }
+  out.push(rule('/ko', '/'), rule('/ko/:path*', '/:path*'))
   return out
 }
 
 export const loadMoves = () => JSON.parse(readFileSync(MOVES_PATH, 'utf8'))
 
 /**
- * Where a URL path lands after the redirects above — `/ko/guide/agent` → `/ko/operate/agents` —
- * or the path unchanged when nothing moved it. One hop, because `docsMoves` forbids chains.
+ * Where a URL path lands after the redirects above — `/guide/agent` → `/operate/agents`, and
+ * `/ko/guide/agent` → `/operate/agents` since the Korean site was removed — or the path unchanged
+ * when nothing moved it. One hop, because `docsMoves` forbids chains.
  * Page and alias moves only: this is for page URLs, which is what a `#fragment` link names.
  */
 export function resolveMoved(path, moves) {
-  const locale = path === '/ko' || path.startsWith('/ko/') ? '/ko' : ''
-  const rest = path.slice(locale.length)
+  const isKo = path === '/ko' || path.startsWith('/ko/')
+  const rest = isKo ? path.slice(3) || '/' : path
   const to = moves.pages?.[rest] ?? moves.aliases?.[rest]
-  return to === undefined ? path : `${locale}${to}`
+  return to ?? rest
 }
 
 /** `vercel.json` as it should read: the existing keys, with `redirects` replaced. */
