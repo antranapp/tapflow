@@ -8086,8 +8086,9 @@ describe('IOSAgent', () => {
     })
     afterEach(() => { fs.rmSync(policyDir, { recursive: true, force: true }) })
 
+    // Turned on, as an admin would: the built-in default is off, and has a test of its own below.
     const policy = (env: NodeJS.ProcessEnv = {}) =>
-      new HelperPolicy({ platform: 'ios', helpers: IOS_HELPERS, path: path.join(policyDir, 'helpers-ios.json'), env, account: 'qa' })
+      new HelperPolicy({ platform: 'ios', helpers: IOS_HELPERS, path: path.join(policyDir, 'helpers-ios.json'), env, account: 'qa', defaults: {} })
     const networkOff = () => policy({ TAPFLOW_DISABLE_HELPERS: IOS_NETWORK_HOOK_HELPER })
 
     async function session(helperPolicy: HelperPolicy, simctl = mockSimctl(true)) {
@@ -8104,7 +8105,18 @@ describe('IOSAgent', () => {
     const dyldSets = (simctl: SimctlWrapper) =>
       vi.mocked(simctl.setSimulatorEnv).mock.calls.filter(([, name]) => name === 'DYLD_INSERT_LIBRARIES')
 
-    it('default: advertises network control and the in-app reads, and a boot sets the library', async () => {
+    it('built-in default: the library is off, so nothing is injected and the injected capabilities are not offered', async () => {
+      const builtIn = new HelperPolicy({ platform: 'ios', helpers: IOS_HELPERS, path: path.join(policyDir, 'helpers-ios.json'), env: {}, account: 'qa' })
+      const simctl = mockSimctl(false)
+      const { agent, browser, joined } = await session(builtIn, simctl)
+      expect(joined.capabilities).not.toContain('network-control')
+      boot(browser, agent)
+      await waitForType(browser, 'device:ready')
+      expect(dyldSets(simctl).length).toBe(0)
+      agent.disconnect(); browser.close()
+    })
+
+    it('on: advertises network control and the in-app reads, and a boot sets the library', async () => {
       const { agent, browser, simctl, joined } = await session(policy())
       expect(joined.capabilities).toEqual(expect.arrayContaining(['network-control', 'field-value', 'keyboard-state', 'helper-policy']))
       expect(simctl.unsetSimulatorEnv).not.toHaveBeenCalled()

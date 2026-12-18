@@ -212,6 +212,8 @@ To capture your steps, tapflow needs to know where each touch landed and what ea
 - **iOS, what a tap touched.** When you boot a device while your steps are captured, tapflow turns on the simulator's app accessibility setting (`ApplicationAccessibilityEnabled`) so the app can report what each tap touched. The name and identifier of what a tap touched, never what a field holds, pass through a temporary file that only the macOS account running tapflow can read. The file is deleted once read, and the name and identifier are kept with the step. tapflow turns the setting back off by the device's next boot without capturing. A simulator that already had it on is left alone. An app already running at boot is covered from its next launch. Turning off **Capture my steps** during a session leaves the setting on until that next boot.
 - **Android, what a tap touched.** When you boot a device while your steps are captured, tapflow records the name and identifier of what each tap touched, with no field contents and no password. Other tools cannot connect to the emulator until it boots without capturing ([Limits](#limits)).
 
+On iOS, field values, the keyboard's position and what a tap touched are read by a library tapflow loads into the simulator, the iOS network library helper. It is off by default, and while it is off tapflow reads none of them. An Admin turns it on under **Mac Resources → Optional helpers** and restarts the agent ([optional host helpers](/reference/configuration#optional-host-helpers)).
+
 ## Troubleshooting {#troubleshooting}
 
 | Symptom | Cause and fix |

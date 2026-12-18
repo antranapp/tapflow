@@ -662,7 +662,7 @@ export class IOSAgent implements DeviceAgent, NetworkControlCapability, Posturab
     this.helperPolicy = options.helperPolicy ?? new HelperPolicy({
       platform: 'ios',
       helpers: IOS_HELPERS,
-      ...(process.env.VITEST ? { path: path.join(tmpdir(), 'tapflow-no-helper-policy', 'helpers-ios.json') } : {}),
+      ...(process.env.VITEST ? { path: path.join(tmpdir(), 'tapflow-no-helper-policy', 'helpers-ios.json'), defaults: {} } : {}),
     })
     this.injectionOn = this.helperPolicy.isEnabled(IOS_NETWORK_HOOK_HELPER)
     if (!this.injectionOn) logger.info('iOS network library is turned off for this agent (ios-network-hook): network on/off and in-app reads are unavailable')

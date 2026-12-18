@@ -12,7 +12,8 @@ import type { AgentHelperState, AgentHelpersRequest, AgentHelpersResponse, Helpe
  * the agent starts (the running policy) and again only to say what the next start will read (the saved policy). Two
  * platform agents on one Mac never share a file, so one's write cannot race or stand in for the other's.
  *
- * **A missing file is every helper on** — what every install did before this existed. **A file that exists and cannot
+ * **A missing file is each helper's built-in default** (`HELPER_DEFAULT_ENABLED`: both off since the release that
+ * stopped injecting by default; every install had both on before). **A file that exists and cannot
  * be read is every helper off**: a host that wrote "off" must not get the helper back because the file was damaged.
  */
 
@@ -41,6 +42,17 @@ export const HELPER_DESCRIPTORS: Readonly<Record<string, HelperDescriptor>> = {
   },
 }
 
+/**
+ * What a helper runs with when nothing is saved for it. Both are off: the network library is injected into every
+ * simulator process (`DYLD_INSERT_LIBRARIES`) and the audio tap asks macOS for audio-recording permission on first
+ * use, and neither is possible on a locked-down host. An admin turns either on from the helpers page, which saves it
+ * for the next start.
+ */
+export const HELPER_DEFAULT_ENABLED: Readonly<Record<string, boolean>> = {
+  [IOS_NETWORK_HOOK_HELPER]: false,
+  [AUDIO_TAP_HELPER]: false,
+}
+
 /** The on-host startup override: a comma-separated list of helper ids this process must run with off. */
 export const DISABLE_HELPERS_ENV = 'TAPFLOW_DISABLE_HELPERS'
 
@@ -62,6 +74,9 @@ export interface HelperPolicyOptions {
   env?: NodeJS.ProcessEnv
   /** The account the file belongs to, for the admin's reply. */
   account?: string
+  /** What a helper runs with when nothing is saved for it; `HELPER_DEFAULT_ENABLED` when not given. Agents pass all-on
+   *  under vitest, where their suites exercise the helpers' features against a policy file that does not exist. */
+  defaults?: Readonly<Record<string, boolean>>
 }
 
 export class HelperPolicy {
@@ -70,6 +85,7 @@ export class HelperPolicy {
   private readonly ids: readonly string[]
   private readonly env: NodeJS.ProcessEnv
   private readonly account: string
+  private readonly defaults: Readonly<Record<string, boolean>>
   private readonly running: ReadonlyMap<string, RunningHelper>
   private writes: Promise<unknown> = Promise.resolve()
 
@@ -79,6 +95,7 @@ export class HelperPolicy {
     this.path = opts.path ?? defaultHelperPolicyPath(opts.platform)
     this.env = opts.env ?? process.env
     this.account = opts.account ?? safeAccount()
+    this.defaults = opts.defaults ?? HELPER_DEFAULT_ENABLED
     // The snapshot is the point: what this process enforces is decided once, and a later write only changes what the
     // next start reads.
     const saved = this.readSaved()
@@ -87,8 +104,12 @@ export class HelperPolicy {
       if (forced.has(id)) return [id, { enabled: false, source: 'host-override' }]
       if (saved.kind === 'unreadable') return [id, { enabled: false, source: 'unreadable' }]
       if (saved.kind === 'ok' && id in saved.helpers) return [id, { enabled: saved.helpers[id]!, source: 'saved' }]
-      return [id, { enabled: true, source: 'default' }]
+      return [id, { enabled: this.defaultEnabled(id), source: 'default' }]
     }))
+  }
+
+  private defaultEnabled(id: string): boolean {
+    return this.defaults[id] ?? true
   }
 
   /** What this process runs with. A helper id this platform does not enforce reads as on: it is not this agent's. */
@@ -106,7 +127,7 @@ export class HelperPolicy {
     return this.ids.map((id) => {
       const d = HELPER_DESCRIPTORS[id] ?? { id, label: id, affects: '' }
       const run = this.running.get(id)!
-      const savedOn = saved.kind === 'unreadable' ? false : saved.kind === 'ok' && id in saved.helpers ? saved.helpers[id]! : true
+      const savedOn = saved.kind === 'unreadable' ? false : saved.kind === 'ok' && id in saved.helpers ? saved.helpers[id]! : this.defaultEnabled(id)
       return { id, label: d.label, affects: d.affects, saved: savedOn, running: run.enabled, runningSource: run.source }
     })
   }

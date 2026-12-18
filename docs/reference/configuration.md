@@ -144,7 +144,9 @@ These variables are set on the **agent** (`tapflow agent start` or `tapflow star
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `TAPFLOW_IOS_CODEC` | `h264` | iOS stream codec, `h264` or `jpeg`. Any other value is `h264`. A browser that cannot decode H.264 falls back to JPEG on its own. |
-| `TAPFLOW_IOS_H264_BITRATE` | `8000000` | iOS H.264 target bitrate (bits/s, a soft cap). Lower means fewer LAN drops and more blockiness in motion. |
+| `TAPFLOW_IOS_H264_BITRATE` | none | Cap on the iOS H.264 bitrate (bits/s). Without it the bitrate follows the screen size and frame rate, between 6 and 30 Mbit/s (about 18 for an iPhone at 60 fps). A cap may go below 6. Lower means fewer LAN drops and more blockiness in motion. With `TAPFLOW_IOS_CAPTURE=legacy` it is the target bitrate instead, `8000000` when unset. |
+| `TAPFLOW_IOS_MAX_FPS` | `60` | Most frames per second an iOS stream sends. Frames are sent when the simulator draws, and 5 a second while the screen does not change. |
+| `TAPFLOW_IOS_CAPTURE` | serve-sim | `legacy` uses the earlier capture, at a fixed 30 frames per second, for this release only. Any other value uses the default. |
 | `TAPFLOW_ANDROID_H264_BITRATE` | `8000000` | The same for an Android emulator streaming over gRPC. |
 | `TAPFLOW_JPEG_QUALITY` | `0.8` | iOS JPEG quality, above 0 and at most 1. JPEG only. Lower means fewer drops and more artifacts. |
 | `TAPFLOW_MAX_SIZE` | per connection | Cap on the longest side (px), both platforms. Lower means less bandwidth and decoding in the browser, and a less sharp picture. When unset, the connection of the person who starts the session decides: native on localhost and LAN HTTPS, `TAPFLOW_MAX_SIZE_LAN` on LAN HTTP, `TAPFLOW_MAX_SIZE_EXTERNAL` on an external connection. `0` means native on every connection. |
@@ -154,7 +156,7 @@ These variables are set on the **agent** (`tapflow agent start` or `tapflow star
 | `TAPFLOW_ANDROID_FPS` | `30` | Android emulator capture frame rate (gRPC). |
 | `TAPFLOW_ANDROID_BACKEND` | by device | `grpc` or `scrcpy` (the fallback). When unset, emulators use gRPC. |
 | `TAPFLOW_ANDROID_GRPC_PORT` | `8554` | First port tried for the gRPC port of an emulator tapflow boots. The first free port from here, stepping by 2, is used. |
-| `TAPFLOW_AUDIO` | on | `off` turns device audio streaming off. See [Audio](/testing/audio). |
+| `TAPFLOW_AUDIO` | on | `off` turns device audio streaming off. iOS audio also needs the `audio-tap` helper turned on. See [Audio](/testing/audio). |
 | `TAPFLOW_DISABLE_HELPERS` | empty | Comma-separated helper ids (`ios-network-hook`, `audio-tap`) this agent runs with off, whatever an Admin saved. See [Optional host helpers](#optional-host-helpers). |
 | `TAPFLOW_ALLOW_DISPLAY_SLEEP` | empty | Any non-empty value, such as `1`, lets the display of the Mac that runs the devices sleep while the agent runs. System sleep is still prevented. See [Agents](/operate/agents#host-display-and-sleep). |
 
@@ -175,7 +177,7 @@ To force a helper off on one Mac whatever is saved, start the agent with a comma
 TAPFLOW_DISABLE_HELPERS=ios-network-hook,audio-tap tapflow agent start
 ```
 
-`TAPFLOW_AUDIO=off` keeps doing what it did before and also counts as `audio-tap` off. With neither the file nor the variable, both helpers are on, as in earlier versions. A file that exists but cannot be read turns both off until an Admin saves again.
+`TAPFLOW_AUDIO=off` keeps doing what it did before and also counts as `audio-tap` off. With neither the file nor the variable, both helpers are off, so nothing is injected into a simulator and macOS shows no audio-recording prompt. Earlier versions had both on. To use network on/off, Flow Capture's in-app reads or simulator audio, an Admin turns the helper on and restarts the agent. A file that exists but cannot be read turns both off until an Admin saves again.
 
 With `ios-network-hook` off, the iOS agent removes the library's variables from each simulator it finds running and from each one it boots, and refuses a boot when it cannot confirm the removal. Apps a simulator started before that keep the library until they are relaunched, so shut a simulator down and boot it again from tapflow after you turn the helper off.
 

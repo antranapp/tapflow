@@ -22,6 +22,11 @@ licensed under the Apache License, Version 2.0.
 It is built into the dashboard, which ships in the relay package, and decodes
 H.264 video in the browser when WebCodecs is not available.
 
+This product includes simulator capture and encoding logic adapted from serve-sim
+(https://github.com/EvanBacon/serve-sim),
+licensed under the Apache License, Version 2.0.
+The file is packages/ios-agent/src/serve-sim-capture-helper.swift.
+
 This product includes emulator_controller.proto from the Android Emulator
 (https://android.googlesource.com/platform/external/qemu),
 licensed under the Apache License, Version 2.0.

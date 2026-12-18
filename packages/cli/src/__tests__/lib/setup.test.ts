@@ -772,13 +772,14 @@ describe('runSetupIos', () => {
     expect(findStep(results, 'network filter')?.ok).toBe(true)
   })
 
-  it('the audio tap turned off on this Mac: no prompt and no permission helper, and the step says why', async () => {
+  it('the audio tap off on this Mac (the default): no prompt and no permission helper, and the step says why without warning', async () => {
     vi.mocked(shouldPrimeAudio).mockReturnValueOnce(false)
     const { requestAudioPermission } = await import('@tapflowio/ios-agent')
     const results = await runSetupIos()
     expect(mockConfirm).not.toHaveBeenCalled()
     expect(requestAudioPermission).not.toHaveBeenCalled()
-    expect(findStep(results, 'audio output')?.detail).toContain('audio tap helper is turned off')
+    expect(findStep(results, 'audio output')?.detail).toContain('audio tap helper is off on this Mac')
+    expect(findStep(results, 'audio output')?.warn).toBeFalsy()
   })
 
   it.each(NON_INTERACTIVE)('넷필터 미설치면 설치를 묻지 않는다 (%s)', async (_shape, notATerminal) => {

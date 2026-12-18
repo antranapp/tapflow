@@ -178,15 +178,15 @@ describe('GET/PUT /api/v1/agents/:agentKey/:platform/helpers', () => {
     ws.send(JSON.stringify({ type: 'agent:register', platform: 'ios', agentId: 'mac-real', agentName: 'mac', capabilities: ['helper-policy'], devices: [] }))
     await waitForType(ws, 'agent:registered')
     const [a, b] = await Promise.all([
-      put(url('mac-real', 'ios'), { helpers: { 'ios-network-hook': false } }, ADMIN()),
-      put(url('mac-real', 'ios', tunnelPort), { helpers: { 'audio-tap': false } }, ADMIN()),
+      put(url('mac-real', 'ios'), { helpers: { 'ios-network-hook': true } }, ADMIN()),
+      put(url('mac-real', 'ios', tunnelPort), { helpers: { 'audio-tap': true } }, ADMIN()),
     ])
     expect([a.status, b.status]).toEqual([200, 200])
     const file = JSON.parse(fs.readFileSync(policyPath, 'utf8')) as { helpers: Record<string, { enabled: boolean }> }
-    expect(file.helpers).toEqual({ 'ios-network-hook': { enabled: false }, 'audio-tap': { enabled: false } })
-    // Saved, not running: the agent applies it at its next start, and the reply says so.
+    expect(file.helpers).toEqual({ 'ios-network-hook': { enabled: true }, 'audio-tap': { enabled: true } })
+    // Saved, not running: both start off, the agent applies the save at its next start, and the reply says so.
     const read = await (await get(url('mac-real', 'ios'), ADMIN())).json() as { helpers: Array<{ id: string; saved: boolean; running: boolean }> }
-    expect(read.helpers.map((h) => [h.id, h.saved, h.running])).toEqual([['ios-network-hook', false, true], ['audio-tap', false, true]])
+    expect(read.helpers.map((h) => [h.id, h.saved, h.running])).toEqual([['ios-network-hook', true, false], ['audio-tap', true, false]])
     // An id this agent does not enforce is refused by the agent and nothing is written.
     const bad = await put(url('mac-real', 'ios'), { helpers: { 'android-thing': false } }, ADMIN())
     expect(bad.status).toBe(422)

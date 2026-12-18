@@ -59,7 +59,7 @@ The error an app sees can differ from the one a real device in airplane mode giv
 
 ### iOS needs the network extension {#ios-needs-the-network-extension}
 
-On iOS, network control needs the tapflow network extension, installed once on the Mac that runs the simulators. It goes on the Mac, not in the simulator, because a simulator shares the Mac's network and has no radio of its own to switch off. The extension comes with tapflow. Installing and approving it, what it can see on the Mac, and how to remove it are in [iOS network extension](/operate/network-extension).
+On iOS, network control needs the tapflow network extension, installed once on the Mac that runs the simulators. It goes on the Mac, not in the simulator, because a simulator shares the Mac's network and has no radio of its own to switch off. The extension comes with tapflow. Installing and approving it, what it can see on the Mac, and how to remove it are in [iOS network extension](/operate/network-extension). It also needs the iOS network library helper, which tapflow loads into the simulator to tell the app it is offline. The helper is off by default: an Admin turns it on under **Mac Resources → Optional helpers** and restarts the agent ([optional host helpers](/reference/configuration#optional-host-helpers)).
 
 ## Troubleshooting {#troubleshooting}
 

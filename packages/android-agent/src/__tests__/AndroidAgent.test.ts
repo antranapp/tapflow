@@ -5296,7 +5296,7 @@ describe('AndroidAgent', () => {
         try {
           agent.disconnect()
           agent = new AndroidAgent({
-            helperPolicy: new HelperPolicy({ platform: 'android', helpers: ANDROID_HELPERS, path: path.join(dir, 'helpers-android.json'), env: off ? { TAPFLOW_DISABLE_HELPERS: AUDIO_TAP_HELPER } : {} }),
+            helperPolicy: new HelperPolicy({ platform: 'android', helpers: ANDROID_HELPERS, path: path.join(dir, 'helpers-android.json'), env: off ? { TAPFLOW_DISABLE_HELPERS: AUDIO_TAP_HELPER } : {}, defaults: {} }),
           }, adb)
           await agent.connect(`ws://127.0.0.1:${port}`)
           vi.mocked(isAudioSupported).mockReturnValue(true)

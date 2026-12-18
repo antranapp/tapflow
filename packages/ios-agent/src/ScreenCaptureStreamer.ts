@@ -6,23 +6,51 @@ import { createLogger, PlatformError } from '@tapflowio/agent-core'
 
 const logger = createLogger('ios-agent:screencapture')
 
-const SWIFT_SRC = join(import.meta.dirname, '..', 'src', 'screencapture-helper.swift')
-const BINARY = join(import.meta.dirname, '..', 'bin', 'screencapture-helper')
+/**
+ * Which capture helper runs. `serve-sim` (the default) is event-driven: it encodes when the simulator draws, up to
+ * `TAPFLOW_IOS_MAX_FPS` (default 60), with a 5 fps idle floor and a bitrate scaled to the pixel rate
+ * (`serve-sim-capture-helper.swift`). `legacy` is the 30 fps timer helper it replaced (`screencapture-helper.swift`),
+ * kept for one release as the way back. Both speak the same stdout/stdin contract, so nothing past this file differs.
+ */
+export type CaptureHelperKind = 'serve-sim' | 'legacy'
 
-function ensureCompiled(): void {
+export function captureHelperKind(env: NodeJS.ProcessEnv = process.env): CaptureHelperKind {
+  return env.TAPFLOW_IOS_CAPTURE === 'legacy' ? 'legacy' : 'serve-sim'
+}
+
+/** The frame-rate cap handed to the serve-sim helper. Falls back to 60 on anything that is not a positive number. */
+export function serveSimMaxFps(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Number(env.TAPFLOW_IOS_MAX_FPS)
+  return Number.isFinite(n) && n > 0 ? n : 60
+}
+
+const HELPERS: Record<CaptureHelperKind, { src: string; binary: string }> = {
+  'serve-sim': {
+    src: join(import.meta.dirname, '..', 'src', 'serve-sim-capture-helper.swift'),
+    binary: join(import.meta.dirname, '..', 'bin', 'serve-sim-capture-helper'),
+  },
+  legacy: {
+    src: join(import.meta.dirname, '..', 'src', 'screencapture-helper.swift'),
+    binary: join(import.meta.dirname, '..', 'bin', 'screencapture-helper'),
+  },
+}
+
+function ensureCompiled(kind: CaptureHelperKind): string {
+  const { src: SWIFT_SRC, binary: BINARY } = HELPERS[kind]
+  const name = kind === 'legacy' ? 'screencapture-helper' : 'serve-sim-capture-helper'
   if (existsSync(BINARY)) {
     // Swift source is not included in the published package — skip recompilation check
-    if (!existsSync(SWIFT_SRC)) return
+    if (!existsSync(SWIFT_SRC)) return BINARY
     const srcMtime = statSync(SWIFT_SRC).mtimeMs
     const binMtime = statSync(BINARY).mtimeMs
-    if (binMtime >= srcMtime) return
+    if (binMtime >= srcMtime) return BINARY
     logger.info('Swift source changed, recompiling...')
     unlinkSync(BINARY)
   }
   if (!existsSync(SWIFT_SRC)) {
-    throw new PlatformError('screencapture-helper binary missing and Swift source not found — reinstall @tapflowio/ios-agent')
+    throw new PlatformError(`${name} binary missing and Swift source not found — reinstall @tapflowio/ios-agent`)
   }
-  logger.info('compiling screencapture-helper...')
+  logger.info(`compiling ${name}...`)
   // -O: the helper runs per frame for the whole session; unoptimised it cost ~2 points of a core more while a video
   // played (11–12% against ~10%, measured).
   execFileSync('swiftc', [
@@ -36,6 +64,7 @@ function ensureCompiled(): void {
     '-framework', 'Metal',
   ], { stdio: ['ignore', 'ignore', 'inherit'] })
   logger.info('compiled OK')
+  return BINARY
 }
 
 export interface PanelSize {
@@ -110,10 +139,13 @@ export class ScreenCaptureStreamer {
   }
 
   start(): ReadableStream<StreamFrame> {
-    ensureCompiled()
+    const kind = captureHelperKind()
+    const binary = ensureCompiled(kind)
+    // The serve-sim helper takes a frame-rate cap rather than a timer rate: it encodes when the simulator draws.
+    const fps = kind === 'serve-sim' ? serveSimMaxFps() : this.fps
 
     const panelArgs = this.panel ? ['--panel', `${this.panel.width}x${this.panel.height}`] : []
-    const proc = spawn(BINARY, [String(this.fps), this.udid, this.codec, ...panelArgs], {
+    const proc = spawn(binary, [String(fps), this.udid, this.codec, ...panelArgs], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, TAPFLOW_IOS_MAX_SIZE: String(this.maxSize) },
     })
